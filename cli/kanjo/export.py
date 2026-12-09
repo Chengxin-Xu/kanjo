@@ -20,7 +20,7 @@ from . import attribution as attr
 from . import perf as perf_mod
 from . import quota
 from .config import Config, default_config_paths
-from .cache import _cache_dir, _dump_session, _load_session, _FILE_LIKE
+from .cache import _cache_dir, _dump_session, _load_session, _signature, _FILE_LIKE, source_path
 from .device import build_device_info
 from .ledger import Ledger, ScanScope, entry_key, marker_key
 from .subscriptions import subscriptions as load_subscriptions
@@ -704,8 +704,13 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
         dt = datetime.fromtimestamp(ts)
         curr_day = dt.date().isoformat()
         start_dt = dt.replace(hour=0, minute=0, second=0, microsecond=0)
-        curr_day_start = start_dt.timestamp()
-        curr_day_end = (start_dt + timedelta(days=1)).timestamp()
+        try:
+            curr_day_start = start_dt.timestamp()
+            curr_day_end = (start_dt + timedelta(days=1)).timestamp()
+        except (OSError, OverflowError):
+            # Windows local-time conversion rejects some dates near the Unix epoch.
+            # The date from the original timestamp is already known, so skip caching it.
+            curr_day_start = curr_day_end = -1.0
         return curr_day
 
     worktree_sig = hashlib.sha1(f"{sorted(resolver._worktrees.items())}".encode("utf-8")).hexdigest()
@@ -1385,12 +1390,23 @@ def mobile_sessions(agg: dict) -> list:
     return [mobile_session(s) for s in agg.get("sessions_detail", [])]
 
 
+def mobile_model_days(aggregate: dict, trimmed: dict) -> None:
+    if "by_model_by_day" not in aggregate:
+        return
+    keys = ("day", "agent", "model", "cost", "tokens", "estimated")
+    trimmed["by_model_by_day"] = [
+        {key: row[key] for key in keys if key in row}
+        for row in aggregate["by_model_by_day"]
+    ]
+
+
 def mobile_document(doc: dict, hide_project_names: bool = False) -> dict:
     """Trim a full export document down to the CONTRACT.md section 11 phone snapshot."""
     projects = []
     for index, project in enumerate(doc["projects"], 1):
         trimmed = {key: project[key] for key in MOBILE_PROJECT_KEYS}
         trimmed["sessions_detail"] = mobile_sessions(project)
+        mobile_model_days(project, trimmed)
         trimmed["id"] = "project-%d" % index
         if hide_project_names:
             trimmed["name"] = "Project %d" % index
@@ -1404,6 +1420,7 @@ def mobile_document(doc: dict, hide_project_names: bool = False) -> dict:
     }
     for name in ("unattributed", "excluded"):
         mobile_buckets[name]["sessions_detail"] = mobile_sessions(buckets[name])
+        mobile_model_days(buckets[name], mobile_buckets[name])
 
     mobile = {key: doc[key] for key in MOBILE_TOP_LEVEL_KEYS}
     mobile["quota_windows"] = private_quota_windows(mobile["quota_windows"])
@@ -1454,7 +1471,7 @@ def check_invariants(doc: dict, tolerance: float = 0.01) -> List[str]:
 def source_fingerprint(dirs: Optional[Dict[str, List[str]]] = None,
                        config: Optional[Config] = None) -> str:
     """Stat fingerprint of all source log files/dbs + config files."""
-    items = [("__export_layout__", "model-days-v1", 0)]
+    items = [("__export_layout__", "model-days-v2", 0)]
     if dirs is None or "antigravity" in dirs:
         # The record decides app accounts: note the current login first, then
         # fingerprint the file so a new line invalidates cached exports.
@@ -1468,24 +1485,13 @@ def source_fingerprint(dirs: Optional[Dict[str, List[str]]] = None,
             items.append(("__agy_app_logins__", None, None))
         except Exception:
             pass
+    backing_files = defaultdict(list)
     for agent, module in SOURCES.items():
-        if dirs is not None:
-            roots = dirs.get(agent, [])
-        else:
-            roots = module.roots()
+        roots = dirs.get(agent, []) if dirs is not None else module.roots()
         for path, parent in module.discover(roots):
-            try:
-                st = os.stat(path)
-                items.append((path, st.st_size, st.st_mtime_ns))
-            except OSError:
-                items.append((path, None, None))
-            if path.endswith((".db", ".sqlite", ".sqlite3")):
-                extra = path + "-wal"
-                try:
-                    st_extra = os.stat(extra)
-                    items.append((extra, st_extra.st_size, st_extra.st_mtime_ns))
-                except OSError:
-                    pass
+            backing_files[source_path(path)].append((agent, path, parent))
+    for path, sessions in backing_files.items():
+        items.append((path, _signature(path), sorted(sessions, key=lambda s: (s[0], s[1], s[2] or ""))))
 
     cfg = config or Config()
     config_paths = []
@@ -1557,10 +1563,11 @@ def source_fingerprint(dirs: Optional[Dict[str, List[str]]] = None,
                 items.append(("__agy_saved_logins__", ",".join(sorted(saved_list)), 0))
     except Exception:
         pass
-    items.sort(key=lambda x: str(x[0]))
+    rows = sorted(json.dumps(row, separators=(",", ":")) for row in items)
     h = hashlib.sha256()
-    for row in items:
-        h.update(("%s:%s:%s;" % (row[0], row[1], row[2])).encode("utf-8"))
+    for row in rows:
+        h.update(row.encode("ascii"))
+        h.update(b"\n")
     return h.hexdigest()
 
 
