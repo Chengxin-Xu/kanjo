@@ -35,6 +35,27 @@ public sealed class ModelAggregationTests : KanjoTestCase
             "2026-10-18", "2026-10-24");
     }
 
+    [Fact]
+    public void TodayUsesOnlyTheModelBilledThatDay()
+    {
+        var now = new DateTimeOffset(2026, 12, 9, 12, 0, 0, TimeSpan.Zero);
+        var spec = new RangeSpec(TimeRange.Today, TimeZoneInfo.Utc,
+            now.AddHours(-12), now.AddHours(12), new Dictionary<string, DateTimeOffset>());
+        var previous = new ModelCost("previous", "codex", 1, Tokens.WithTotal(100), true);
+        var current = new ModelCost("current", "codex", 8, Tokens.WithTotal(800), false);
+        RoList<ModelDayCost> modelDays = [new("2026-12-08", previous), new("2026-12-09", current)];
+        var project = MakeProject("p", [previous, current]) with { ByModelByDay = modelDays };
+        var filteredProject = new FilteredProject(project, 8, 800, 1, [], [], [], null, null);
+        Assert.Equal(current, Assert.Single(ModelAggregation.Aggregate(filteredProject, spec)));
+
+        var bucket = new SessionBucket(9, Tokens.WithTotal(900), 1, null, null, [], modelDays);
+        var filteredBucket = RangeEngine.Filter(bucket, spec);
+        Assert.Equal(800, filteredBucket.Tokens);
+        Assert.Equal(8, filteredBucket.Cost);
+        Assert.Equal(current, Assert.Single(ModelAggregation.Aggregate(
+            MakeFilteredReport([], unattributed: filteredBucket, spec: spec))));
+    }
+
     /// <summary>All 范围：直接汇总各项目的 by_model（精确值），包含 cache 读写并按总 token 降序排序。</summary>
     [Fact]
     public void TestAllRangeUsesProjectByModelExact()
@@ -95,7 +116,7 @@ public sealed class ModelAggregationTests : KanjoTestCase
         Assert.False(result[0].Estimated);
     }
 
-    /// <summary>多模型会话平分 token，整除余数给首个模型，标记 estimated=true；单模型会话 estimated=false。</summary>
+    /// <summary>多模型会话平分 token，整除余数给首个模型，不标记 estimated（「预估」只指价格未知）；单模型会话同样 estimated=false。</summary>
     [Fact]
     public void TestMultiModelSessionSplitsEvenlyWithRemainderToFirstModel()
     {
@@ -129,9 +150,9 @@ public sealed class ModelAggregationTests : KanjoTestCase
         Assert.Equal(10.0, m1.Cost, 9);
         Assert.Equal(10.0, m2.Cost, 9);
 
-        Assert.True(m0.Estimated);
-        Assert.True(m1.Estimated);
-        Assert.True(m2.Estimated);
+        Assert.False(m0.Estimated);
+        Assert.False(m1.Estimated);
+        Assert.False(m2.Estimated);
     }
 
     /// <summary>范围报告下模型行总 token 之和严格等于总览 hero 总 token 数。</summary>
@@ -224,5 +245,31 @@ public sealed class ModelAggregationTests : KanjoTestCase
 
         Assert.Empty(ModelAggregation.Apportion(10, []));
         Assert.Equal([0, 0], ModelAggregation.Apportion(0, [1.0, 2.0]).ToArray());
+    }
+
+    /// <summary>项目页：非 All 范围只列该项目范围内会话用到的模型，All 原样返回 by_model。</summary>
+    [Fact]
+    public void TestProjectRangeListsOnlyInRangeModels()
+    {
+        RoList<ModelCost> allTime =
+        [
+            new ModelCost("opus", "claude", 500.0, Tokens.WithTotal(100_000), false),
+            new ModelCost("grok", "grok", 50.0, Tokens.WithTotal(10_000), false),
+        ];
+        var s = new Session("s1", "claude", "Claude Code",
+            "2026-10-22T10:00:00Z", "2026-10-22T10:30:00Z", null, null, ["opus"], 3.0,
+            MakeTokens(100, 200, 300, 400), 1, "dominant", 0, null, null);
+        var fp = new FilteredProject(MakeProject("p", allTime, [s]), 3.0, 1000, 1, [], [], [s], null, null);
+
+        var ranged = ModelAggregation.Aggregate(fp,
+            new RangeSpec(TimeRange.Days7, TimeZoneInfo.Utc, null, null, new Dictionary<string, DateTimeOffset>()));
+        Assert.Single(ranged);
+        Assert.Equal("opus", ranged[0].Model);
+        Assert.Equal(1000, ranged[0].Tokens.Total);
+        Assert.Equal(3.0, ranged[0].Cost, 9);
+
+        var all = ModelAggregation.Aggregate(fp,
+            new RangeSpec(TimeRange.All, TimeZoneInfo.Utc, null, null, new Dictionary<string, DateTimeOffset>()));
+        Assert.Equal(allTime, all);
     }
 }

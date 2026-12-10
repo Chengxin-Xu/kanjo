@@ -55,7 +55,7 @@ struct AgentsView: View {
                 return ctx.filtered()
             }
         }()
-        let summary = AgentSummary.build(report: report, filtered: filtered, quotaNow: effectiveQuotaNow)
+        let summary = panelData?.agentSummary ?? AgentSummary.build(report: report, filtered: filtered, quotaNow: effectiveQuotaNow)
 
         ScrollViewReader { proxy in
             OptionalScrollView {
@@ -126,19 +126,7 @@ struct AgentsView: View {
     }
 
     private var effectiveQuotaNow: Date {
-        let realNow = Date()
-        guard isSnapshotMode, let windows = report.quotaWindows, !windows.isEmpty else {
-            return realNow
-        }
-        let allEnded = windows.values.allSatisfy { w in
-            (ReportDates.parseTimestamp(w.weeklyResetsAt) ?? .distantPast) <= realNow
-        }
-        guard allEnded else { return realNow }
-        let fiveHourResets = windows.values.compactMap { $0.fiveHourResetsAt.flatMap(ReportDates.parseTimestamp) }
-        if let earliest5h = fiveHourResets.min() {
-            return earliest5h.addingTimeInterval(-6660)
-        }
-        return ReportDates.parseTimestamp(report.generatedAt) ?? realNow
+        AgentSummary.quotaReference(report: report, now: Date(), isSnapshot: isSnapshotMode)
     }
 
     private func sharedQuotaLabelWidth(for rows: [AgentSummaryRow]) -> CGFloat {
@@ -186,6 +174,16 @@ struct AgentsView: View {
                     .font(.system(size: 13.5, weight: .medium, design: .rounded).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if summary.totalCredits > 0 {
+                    Text("·")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                    Text(L10n.tr("overview.credits_count", Fmt.credits(summary.totalCredits)))
+                        .font(.system(size: 13.5, weight: .medium, design: .rounded).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .hoverTip(L10n.tr("common.credits_help"))
+                }
             }
             .hoverTip(report.costNoteDisplayText)
 
@@ -206,14 +204,17 @@ struct AgentsView: View {
     private func proportionBar(rows: [AgentSummaryRow]) -> some View {
         GeometryReader { geo in
             let gap: CGFloat = 1.5
-            let count = rows.count
-            let avail = max(geo.size.width - CGFloat(max(count - 1, 0)) * gap, 0)
+            let widths = LayoutMath.segmentWidths(
+                available: geo.size.width,
+                weights: rows.map(\.share),
+                gap: gap,
+                minWidth: 2
+            )
             HStack(spacing: gap) {
-                ForEach(rows) { row in
-                    let w = max(avail * CGFloat(max(row.share, 0)), 2)
+                ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
                     Rectangle()
                         .fill(AgentPalette.color(for: row.agent))
-                        .frame(width: w)
+                        .frame(width: widths[i])
                         .hoverTip("\(row.label) · \(Fmt.tokens(row.tokens)) (\(Fmt.percent(row.share)))")
                 }
             }
@@ -396,6 +397,12 @@ private struct AgentDetailRow: View {
                 .font(.system(size: 11, weight: .medium, design: .rounded))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: true, vertical: false)
+            if row.credits > 0 {
+                Text(L10n.tr("overview.credits_count", Fmt.credits(row.credits)))
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
             if let m = row.multiplier {
                 Text(Fmt.multiple(m))
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -500,14 +507,18 @@ struct AgentDetailCard: View {
             (t.cacheRead, AgentPalette.tokenCacheRead),
             (t.cacheWrite, AgentPalette.tokenCacheWrite),
         ].filter { $0.tokens > 0 }
-        let total = max(parts.reduce(0) { $0 + $1.tokens }, 1)
         return GeometryReader { geo in
-            let avail = max(geo.size.width - CGFloat(max(parts.count - 1, 0)), 0)
+            let widths = LayoutMath.segmentWidths(
+                available: geo.size.width,
+                weights: parts.map { Double($0.tokens) },
+                gap: 1,
+                minWidth: 2
+            )
             HStack(spacing: 1) {
-                ForEach(Array(parts.enumerated()), id: \.offset) { _, p in
+                ForEach(Array(parts.enumerated()), id: \.offset) { i, p in
                     Rectangle()
                         .fill(p.color)
-                        .frame(width: max(avail * CGFloat(p.tokens) / CGFloat(total), 2))
+                        .frame(width: widths[i])
                 }
             }
             .clipShape(Capsule())
@@ -617,7 +628,8 @@ struct AgentDetailCard: View {
     }
 
     private var modelsBlock: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let hasCredits = row.models.contains { $0.credits > 0 }
+        return VStack(alignment: .leading, spacing: 5) {
             SectionTitle(L10n.tr("agents.detail.models"))
             Grid(alignment: .leading, horizontalSpacing: 4.5, verticalSpacing: 4) {
                 GridRow {
@@ -626,6 +638,7 @@ struct AgentDetailCard: View {
                     Text(L10n.tr("agents.detail.models.hit")).gridColumnAlignment(.trailing)
                     Text(L10n.tr("agents.detail.models.speed")).gridColumnAlignment(.trailing)
                     Text(L10n.tr("project.cost")).gridColumnAlignment(.trailing)
+                    if hasCredits { Text(L10n.tr("project.credits")).gridColumnAlignment(.trailing) }
                 }
                 .font(.system(size: 9.5))
                 .foregroundStyle(.tertiary)
@@ -657,6 +670,11 @@ struct AgentDetailCard: View {
                             .foregroundStyle(m.perf?.tps == nil ? .tertiary : .secondary)
                         Text(Fmt.money(m.cost, currency: currency))
                             .font(.system(size: 10, weight: .medium))
+                        if hasCredits {
+                            Text(Fmt.credits(m.credits))
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 if let others = row.othersModel {
@@ -712,18 +730,25 @@ struct AgentDetailCard: View {
     }
 
     private var projectProportionBar: some View {
-        let segCount = row.projectShares.count + (row.othersProjectShare == nil ? 0 : 1)
         let gap: CGFloat = 1.5
+        let weights: [Double] = row.projectShares.map(\.share)
+            + (row.othersProjectShare.map { [$0.share] } ?? [])
         return GeometryReader { geo in
-            let avail = max(geo.size.width - CGFloat(max(segCount - 1, 0)) * gap, 0)
+            let widths = LayoutMath.segmentWidths(
+                available: geo.size.width,
+                weights: weights,
+                gap: gap,
+                minWidth: 3
+            )
             HStack(spacing: gap) {
                 ForEach(Array(row.projectShares.enumerated()), id: \.element.id) { idx, seg in
-                    projectBarSegment(index: idx, seg: seg, avail: avail)
+                    projectBarSegment(index: idx, seg: seg, width: widths[idx])
                 }
                 if let others = row.othersProjectShare {
+                    let othersWidth = widths[row.projectShares.count]
                     Rectangle()
                         .fill(AgentPalette.neutral)
-                        .frame(width: max(avail * CGFloat(max(others.share, 0)), 3))
+                        .frame(width: othersWidth)
                         .hoverTip("\(L10n.tr("agents.detail.others")) (\(others.count)) · \(Fmt.money(others.cost, currency: currency)) (\(Fmt.percent(others.share)))")
                 }
             }
@@ -770,10 +795,10 @@ struct AgentDetailCard: View {
         }
     }
 
-    private func projectBarSegment(index: Int, seg: AgentProjectShare, avail: CGFloat) -> some View {
+    private func projectBarSegment(index: Int, seg: AgentProjectShare, width: CGFloat) -> some View {
         let rect = Rectangle()
             .fill(projectSegmentColor(index: index))
-            .frame(width: max(avail * CGFloat(max(seg.share, 0)), 3))
+            .frame(width: width)
 
         if forShare {
             return AnyView(rect)

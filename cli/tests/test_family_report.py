@@ -112,6 +112,24 @@ class FamilyReportExportTest(unittest.TestCase):
         privacy_err = check_privacy_backstop(raw_bytes)
         self.assertIsNone(privacy_err, "family-server privacy backstop failed: %s" % privacy_err)
 
+    def test_quota_drops_unrecognized_account_data(self):
+        from kanjo.config import Config
+        quota = {"antigravity": {"weekly_used_percent": 42, "extra_windows": [
+            {"title": "Claude", "user_email": "alice@example.com", "used_percent": 10}
+        ]}}
+        with mock.patch("kanjo.export.quota.quota_windows", return_value=quota):
+            doc = export.build_family_report(config=Config(), dirs=FIXTURE_DIRS)
+        self.assertNotIn("alice@example.com", json.dumps(doc))
+        self.assertNotIn("user_email", json.dumps(doc))
+
+    def test_legacy_cached_quota_is_not_reused(self):
+        with tempfile.TemporaryDirectory() as cache:
+            path = os.path.join(cache, "family-report-last.json")
+            with open(path, "w") as f:
+                json.dump({"fingerprint": "fixture", "scanned_at": 100,
+                           "doc": {"quota_windows": {"antigravity": {"user_email": "alice@example.com"}}}}, f)
+            self.assertIsNone(export.load_fast_family_report("fixture", directory=cache, now=101))
+
     def test_family_report_null_member_label_by_default(self):
         code, out, err = self._run_cli("export", "--family-report")
         self.assertEqual(code, 0, err)
@@ -668,6 +686,28 @@ class TestFamilyReportAccountsFilter(unittest.TestCase):
                 doc = export.build_family_report(config=cfg, scan_result=scan_res)
                 self.assertIn("antigravity", doc["quota_windows"])
 
+    def test_quota_windows_uses_live_fetch_email_over_log_index(self):
+        from kanjo.config import Config
+
+        cfg = Config(family_accounts=["kid@example.com"])
+        scan_res = export.ScanResult(sessions=[], failed_files=[], stats={})
+        live = {"antigravity": {"weekly_resets_at": "2099-11-14T12:00:00Z", "weekly_used_percent": 40.0,
+                                "email": "other@example.com"}}
+        with mock.patch("kanjo.quota_fetch.fetch_all_quotas", return_value=live), \
+                mock.patch("kanjo.antigravity_accounts.AntigravityAccountIndex.get_current_account",
+                           return_value="kid@example.com"):
+            doc = export.build_family_report(config=cfg, scan_result=scan_res)
+        self.assertNotIn("antigravity", doc["quota_windows"])
+
+        live["antigravity"]["email"] = "Kid@Example.com"
+        with mock.patch("kanjo.quota_fetch.fetch_all_quotas", return_value=live), \
+                mock.patch("kanjo.antigravity_accounts.AntigravityAccountIndex.get_current_account",
+                           return_value="other@example.com"):
+            doc = export.build_family_report(config=cfg, scan_result=scan_res)
+        self.assertIn("antigravity", doc["quota_windows"])
+        self.assertNotIn("email", doc["quota_windows"]["antigravity"])
+        self.assertNotIn("example.com", json.dumps(doc))
+
 
 class TestFamilyReportDevice(unittest.TestCase):
     def setUp(self):
@@ -884,3 +924,13 @@ class TestFamilyReportDevice(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestReportRedirects(unittest.TestCase):
+    def test_authorization_is_not_forwarded_on_redirect(self):
+        from kanjo.report_family import _report_request
+        import urllib.request
+        request = _report_request('https://family.example/api/report', b'{}', 'secret')
+        redirected = urllib.request.HTTPRedirectHandler().redirect_request(
+            request, None, 302, 'Found', {}, 'https://other.example/')
+        self.assertNotIn('Authorization', redirected.headers)
+        self.assertNotIn('Authorization', redirected.unredirected_hdrs)

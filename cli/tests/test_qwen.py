@@ -1,5 +1,9 @@
 import os
+import json
+import shutil
+import tempfile
 import unittest
+from unittest import mock
 
 from kanjo.sources import qwen
 
@@ -39,12 +43,57 @@ class QwenSourceTest(unittest.TestCase):
         self.assertEqual(msg.thinking, 80)
         self.assertEqual(msg.key, "qwen:qwen-sess-1:req-qwen-1")
 
+    def test_malformed_usage_entries_do_not_hide_valid_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            usage_dir = os.path.join(tmp, "usage")
+            os.makedirs(usage_dir)
+            usage = os.path.join(usage_dir, "token-usage-2026-10.jsonl")
+            with open(usage, "w") as handle:
+                for record in ([], {"sessionId": []}, {"sessionId": ""}, {"sessionId": "valid"}):
+                    handle.write(json.dumps(record) + "\n")
+            self.assertEqual(qwen.discover([tmp]), [(usage, None), (usage + "::valid", None)])
+
     def test_dedupe_keys_stable(self):
         discovered = qwen.discover([FIXTURE_QWEN])
         path = discovered[0][0]
         s1 = qwen.parse_file(path)
         s2 = qwen.parse_file(path)
         self.assertEqual([m.key for m in s1.messages], [m.key for m in s2.messages])
+
+    def test_stray_file_does_not_fall_back_to_home_qwen(self):
+        tmp = tempfile.mkdtemp(prefix="kanjo-qwen-stray-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        stray = os.path.join(tmp, "notes.txt")
+        data = os.path.join(tmp, "data")
+        seen = []
+
+        def tracking(path):
+            seen.append(os.path.abspath(os.fspath(path)))
+            return False
+
+        with mock.patch.dict(os.environ, {"KANJO_DATA_DIR": data, "KANJO_QWEN_DIR": ""}), \
+                mock.patch("os.path.isdir", tracking):
+            root = qwen._locate_qwen_root(stray)
+        self.assertEqual(os.path.abspath(root), os.path.abspath(os.path.join(data, "no-qwen")))
+        self.assertNotIn(os.path.abspath(os.path.expanduser("~/.qwen")), seen)
+
+    def test_stray_file_stops_at_windows_drive_root(self):
+        with mock.patch.dict(os.environ, {"KANJO_QWEN_DIR": "C:\\configured"}), \
+                mock.patch("os.path.isdir", side_effect=[False, False]) as isdir:
+            root = qwen._locate_qwen_root("C:\\logs\\notes.txt")
+        self.assertEqual(root, "C:\\configured")
+        self.assertEqual(isdir.call_count, 2)
+
+    def test_stray_file_names_home_qwen_when_unisolated(self):
+        tmp = tempfile.mkdtemp(prefix="kanjo-qwen-stray-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        stray = os.path.join(tmp, "notes.txt")
+        profile = {"USERPROFILE": os.environ["USERPROFILE"]} if "USERPROFILE" in os.environ else {}
+        expected = qwen.winsupport.expanduser("~/.qwen")
+        with mock.patch.dict(os.environ, profile, clear=True), \
+                mock.patch("os.path.isdir", return_value=False):
+            root = qwen._locate_qwen_root(stray)
+        self.assertEqual(root, expected)
 
 
 if __name__ == "__main__":

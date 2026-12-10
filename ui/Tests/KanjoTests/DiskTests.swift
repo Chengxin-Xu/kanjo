@@ -11,6 +11,14 @@ final class DiskTests: KanjoTestCase {
         try DiskDecoder.decode(Data(contentsOf: try fixtureURL()))
     }
 
+    func testWideDiskCountsDecodeAndSum() throws {
+        let json = #"{"schema_version":1,"generated_at":"synthetic","total_bytes":5000000000000,"reclaimable_bytes":5000000000000,"agents":[{"agent":"test","label":"Test","bytes":5000000000000,"entries":[{"id":"a","kind":"cache","path":"/synthetic","bytes":5000000000000,"files":3000000000,"deletable":"always","blocked":[]}]}]}"#
+        let report = try DiskDecoder.decode(Data(json.utf8))
+        XCTAssertEqual(report.summedReclaimableBytes, 5_000_000_000_000)
+        XCTAssertEqual(report.allEntries[0].files, 3_000_000_000)
+        XCTAssertEqual(Fmt.bytes(report.totalBytes), "5 TB")
+    }
+
     func testFixtureDecodes() throws {
         let r = try loadFixture()
         XCTAssertEqual(r.schemaVersion, 1)
@@ -210,6 +218,23 @@ final class DiskTests: KanjoTestCase {
             "export PATH=\"$PATH\"; python3 -m kanjo disk clean codex:cache --dry-run")
     }
 
+    /// 空目录的 CLI 报告把 oldest/newest 写成 null。整份磁盘报告仍要能解码，否则磁盘页打不开。
+    func testEmptyEntryNullDatesDoNotFailTheReport() throws {
+        let report = try DiskDecoder.decode(Data("""
+        {"schema_version":1,"generated_at":"2026-10-25T10:00:00Z","total_bytes":0,"reclaimable_bytes":0,
+         "agents":[{"agent":"codex","label":"Codex CLI","bytes":0,"entries":[
+           {"id":"codex:cache","kind":"cache","path":"/Users/alice/.codex/cache","bytes":0,"files":0,
+            "oldest":null,"newest":null,"deletable":"always","blocked":[]}
+         ]}]}
+        """.utf8))
+        let entry = try XCTUnwrap(report.agents.first?.entries.first)
+        XCTAssertEqual(entry.id, "codex:cache")
+        XCTAssertNil(entry.oldest)
+        XCTAssertNil(entry.newest)
+        XCTAssertEqual(entry.files, 0)
+        XCTAssertTrue(entry.isReclaimable)
+    }
+
     func testCleanPlanText() throws {
         let report = try DiskDecoder.decode(Data("""
         {"schema_version":1,"generated_at":"2026-10-25T10:00:00Z","total_bytes":7000000000,"reclaimable_bytes":7000000000,
@@ -261,6 +286,35 @@ final class DiskTests: KanjoTestCase {
             "/tmp/disk.json")
         XCTAssertNil(DefaultPaths.diskDataOverride(arguments: ["Kanjo", "--data", "/tmp/a.json"]))
     }
+
+    func testConfirmCommandIncludesPreviewPaths() {
+        let command = DiskCommand.clean(from: "kanjo export", ids: [], olderThan: nil, confirmed: true,
+                                        mergedWorktrees: true, onlyPaths: ["/tmp/a b", "/tmp/other"])
+        XCTAssertTrue(command.contains("--only-paths - --yes"))
+        let paths = ["/tmp/a b", "/tmp/other"]
+        XCTAssertEqual(try? JSONDecoder().decode([String].self, from: DiskCommand.cleanInput(paths)!), paths)
+        XCTAssertEqual(try? JSONDecoder().decode([String].self, from: DiskCommand.cleanInput([])!), [])
+        XCTAssertNil(DiskCommand.cleanInput(nil))
+    }
+
+    #if os(macOS)
+    func testProcessRunnerWritesAndClosesStdin() throws {
+        let paths = (0..<5000).map { "/tmp/path \($0)" }
+        let input = DiskCommand.cleanInput(paths)!
+        let (status, output, _, timedOut) = try CLIDataSource.run(command: "cat", cwd: nil, timeout: 10, stdin: input)
+        XCTAssertFalse(timedOut)
+        XCTAssertEqual(status, 0)
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: output), paths)
+    }
+
+    func testProcessRunnerSurvivesChildExitingBeforeReadingStdin() throws {
+        let input = Data(repeating: 0x61, count: 8 * 1024 * 1024)
+        let (status, _, _, timedOut) = try CLIDataSource.run(
+            command: "/bin/sh -c 'exit 0'", cwd: nil, timeout: 10, stdin: input)
+        XCTAssertFalse(timedOut)
+        XCTAssertEqual(status, 0)
+    }
+    #endif
 
     func testFileDiskSourceLoadsFixture() async throws {
         let r = try await FileDiskSource(url: try fixtureURL()).load()
@@ -369,6 +423,75 @@ final class DiskTests: KanjoTestCase {
         XCTAssertNil(result.skipped[1].detail)
         XCTAssertEqual(DiskBlock.short("not_merged"), "not merged")
         XCTAssertEqual(DiskBlock.short("worktree_remove_failed"), "git refused")
+    }
+
+    func testPartialCleanSkipReasonsAreLocalized() {
+        let reasons = ["move_failed", "changed", "active", "not_merged", "uncommitted_changes",
+                       "refused", "nothing_to_move"]
+        for reason in reasons {
+            let short = DiskBlock.short(reason)
+            // Must come from Localizable.strings, never the underscore form of the CLI code.
+            XCTAssertFalse(short.contains("_"), "raw code leaked for \(reason): \(short)")
+            XCTAssertEqual(short, L10n.tr("disk.block.\(reason)"))
+            let explanation = DiskBlock.explanation(reason)
+            XCTAssertEqual(explanation, L10n.tr("disk.block.explanation.\(reason)"))
+            XCTAssertNotEqual(explanation, L10n.tr("disk.block.explanation.default"))
+        }
+        XCTAssertEqual(DiskBlock.short("move_failed"), "could not move")
+        XCTAssertEqual(DiskBlock.short("changed"), "changed since preview")
+        XCTAssertTrue(DiskCleanFlow.presentsAsResultCard(
+            CleanResult(moved: ["/a"], freedBytes: 1,
+                        skipped: [CleanSkip(id: "x", reason: "move_failed")])))
+    }
+
+    func testSelectionAfterPartialCleanKeepsSkippedEntries() throws {
+        let report = try loadFixture()
+        let kept = report.allEntries.first { $0.isReclaimable }!
+        let gone = report.allEntries.first { $0.isReclaimable && $0.id != kept.id }!
+        let selected: Set<String> = [kept.id, gone.id]
+        let result = CleanResult(
+            moved: [gone.path, kept.path + "/old.jsonl"],
+            freedBytes: gone.bytes + 10,
+            skipped: [CleanSkip(id: kept.id, reason: "move_failed")])
+        let next = DiskCleanFlow.selectionAfter(selected: selected, report: report, result: result)
+        XCTAssertEqual(next, [kept.id])
+        XCTAssertTrue(DiskCleanFlow.resultShowsMovedPaths(result))
+        XCTAssertFalse(DiskCleanFlow.canBeginMove(applying: true, movedCount: 2))
+        XCTAssertFalse(DiskCleanFlow.canBeginMove(applying: false, movedCount: 0))
+        XCTAssertTrue(DiskCleanFlow.canBeginMove(applying: false, movedCount: 2))
+    }
+
+    func testCleanPreviewFreezesOlderThanAndPaths() {
+        let preview = DiskCleanPreview(
+            ids: ["codex:cache"],
+            olderThan: "30d",
+            result: CleanResult(moved: ["/tmp/a"], freedBytes: 1, skipped: []),
+            merged: false)
+        XCTAssertEqual(preview.olderThan, "30d")
+        XCTAssertEqual(preview.result.moved, ["/tmp/a"])
+        XCTAssertEqual(
+            DiskCommand.clean(from: "kanjo export", ids: preview.ids, olderThan: preview.olderThan,
+                              confirmed: true, onlyPaths: preview.result.moved),
+            "kanjo disk clean codex:cache --older-than 30d --only-paths - --yes")
+    }
+
+    func testDiskReportCacheInvalidate() throws {
+        let root = try XCTUnwrap(DefaultPaths.packageRoot)
+        let directory = root.appendingPathComponent(".build/disk-cache-invalidate-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = DiskReportCache(directory: directory)
+        cache.save(try loadFixture())
+        XCTAssertNotNil(cache.load())
+        cache.invalidate()
+        XCTAssertNil(cache.load())
+    }
+
+    func testAutoCleanRequiresOptIn() throws {
+        let report = try worktreeReport()
+        XCTAssertNil(MergedWorktreeAutoClean.candidates(enabled: false, report: report, lastAttempt: []))
+        XCTAssertNotNil(MergedWorktreeAutoClean.candidates(enabled: true, report: report, lastAttempt: []))
+        AppDefaults.store.removeObject(forKey: SettingsKeys.diskAutoCleanMergedWorktrees)
+        XCTAssertFalse(AppDefaults.store.bool(forKey: SettingsKeys.diskAutoCleanMergedWorktrees))
     }
 
     func testDiskDataSourceReadsFixture() async throws {

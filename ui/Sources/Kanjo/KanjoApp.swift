@@ -143,14 +143,14 @@ struct KanjoMenuBarApp: App {
                 .environmentObject(store)
                 .environmentObject(disk)
         } label: {
-            MenuBarLabel(store: store, showAmount: showAmount)
+            MenuBarLabel(store: store.menuBarState, showAmount: showAmount)
         }
         .menuBarExtraStyle(.window)
     }
 }
 
 struct MenuBarLabel: View {
-    @ObservedObject var store: ReportStore
+    @ObservedObject var store: MenuBarState
     let showAmount: Bool
     @AppStorage(SettingsKeys.timeRange, store: AppDefaults.store) private var rangeRaw = TimeRange.all.rawValue
     @AppStorage(SettingsKeys.menuBarMode, store: AppDefaults.store) private var menuBarMode = MenuBarMode.cost.rawValue
@@ -164,14 +164,9 @@ struct MenuBarLabel: View {
             Image(systemName: "exclamationmark.triangle")
             if showAmount { Text(mode == .tokens ? "—" : "$—").monospacedDigit() }
         } else if showAmount, let r = store.report {
-            if mode == .tokens {
-                Image(systemName: "circle.hexagongrid")
-                Text(tokensText(r)).monospacedDigit()
-            } else {
-                Text(amount(r)).monospacedDigit()
-            }
+            Text(mode == .tokens ? tokensText(r) : amount(r)).monospacedDigit()
         } else {
-            Image(systemName: mode == .tokens ? "circle.hexagongrid" : "dollarsign.circle")
+            Image(systemName: mode == .tokens ? "t.circle" : "dollarsign.circle")
         }
     }
 

@@ -25,10 +25,13 @@ class APIHandler(BaseHTTPRequestHandler):
     # Attached by factory/server
     db_path: str = ""
     rate_limiter: Optional[RateLimiter] = None
+    # Looser per-token ceiling so rotating device ids cannot bypass the per-device limit.
+    token_rate_limiter: Optional[RateLimiter] = None
 
     def log_message(self, format: str, *args) -> None:
         """Sanitized log output - never prints request bodies or tokens."""
-        logger.info("%s - %s", self.address_string(), format % args)
+        # Request targets may contain credentials; never log them.
+        logger.info("%s - request handled", self.address_string())
 
     def _send_json_response(self, status: int, data: dict, headers: Optional[dict] = None) -> None:
         payload = json.dumps(data).encode("utf-8")
@@ -88,17 +91,17 @@ class APIHandler(BaseHTTPRequestHandler):
                     self._send_json_response(HTTPStatus.BAD_REQUEST, {"status": "error", "error": "Invalid Content-Length"})
                     return
 
+                if content_length < 0:
+                    self._send_json_response(HTTPStatus.BAD_REQUEST, {"status": "error", "error": "Invalid Content-Length"})
+                    return
+
                 if content_length > MAX_PAYLOAD_BYTES:
                     logger.warning("Rejected report from '%s': Content-Length exceeds 2 MB (%d bytes)", member_name, content_length)
-                    # Drain incoming stream so client socket receives 413 cleanly
+                    # Bound the time and bytes spent draining an oversized upload.
+                    self.connection.settimeout(1.0)
                     try:
-                        remaining = content_length
-                        while remaining > 0:
-                            chunk = self.rfile.read(min(remaining, 65536))
-                            if not chunk:
-                                break
-                            remaining -= len(chunk)
-                    except Exception:
+                        self.rfile.read(min(content_length, MAX_PAYLOAD_BYTES + 65536))
+                    except (OSError, TimeoutError):
                         pass
                     self.close_connection = True
                     self._send_json_response(
@@ -108,7 +111,8 @@ class APIHandler(BaseHTTPRequestHandler):
                     )
                     return
             else:
-                content_length = None
+                self._send_json_response(HTTPStatus.LENGTH_REQUIRED, {"status": "error", "error": "Content-Length required"})
+                return
 
             # 3. Read body with limit
             if content_length is not None:
@@ -129,7 +133,7 @@ class APIHandler(BaseHTTPRequestHandler):
             # 4. Privacy backstop check
             privacy_err = check_privacy_backstop(raw_body)
             if privacy_err:
-                logger.warning("Rejected report from '%s': %s", member_name, privacy_err)
+                logger.warning("Rejected report from '%s': privacy check failed", member_name)
                 self._send_json_response(HTTPStatus.BAD_REQUEST, {"status": "error", "error": privacy_err})
                 return
 
@@ -145,22 +149,41 @@ class APIHandler(BaseHTTPRequestHandler):
             # 6. Validate payload structure and types
             val_err = validate_report_payload(payload)
             if val_err:
-                logger.warning("Rejected report from '%s': %s", member_name, val_err)
+                logger.warning("Rejected report from '%s': validation failed", member_name)
                 self._send_json_response(HTTPStatus.BAD_REQUEST, {"status": "error", "error": val_err})
                 return
 
-            # 7. Rate limiting check (60 s per-token window)
+            # 7. Rate limiting check (60 s window per token and device; one token
+            # may be used on several computers)
             if self.rate_limiter:
-                allowed, retry_after = self.rate_limiter.check_and_record(token_hash, now=time.time())
+                payload_device = payload.get("device")
+                slot = payload_device.get("id") if isinstance(payload_device, dict) else None
+                limit_key = f"{token_hash}:{slot or 'legacy'}"
+                allowed, retry_after = self.rate_limiter.check_and_record(limit_key, now=time.time())
+                error = "Rate limit exceeded (1 request per 60s per device)"
+                if allowed and self.token_rate_limiter:
+                    allowed, retry_after = self.token_rate_limiter.check_and_record(token_hash, now=time.time())
+                    error = "Rate limit exceeded (too many requests for this token)"
                 if not allowed:
                     logger.warning("Rejected report from '%s': rate limit exceeded (retry in %.1fs)", member_name, retry_after)
                     retry_secs = max(1, int(math.ceil(retry_after)))
                     self._send_json_response(
                         HTTPStatus.TOO_MANY_REQUESTS,
-                        {"status": "error", "error": "Rate limit exceeded (1 request per 60s per token)"},
+                        {"status": "error", "error": error},
                         headers={"Retry-After": str(retry_secs)},
                     )
                     return
+
+            # Recheck ownership under a write lock so revocation or merge cannot
+            # race the insert after the initial authentication.
+            conn.execute("BEGIN IMMEDIATE")
+            member = db.get_member_by_token_hash(conn, token_hash)
+            if not member:
+                conn.rollback()
+                self._send_json_response(HTTPStatus.UNAUTHORIZED, {"status": "error", "error": "Unauthorized"})
+                return
+            member_id = member["id"]
+            member_name = member["name"]
 
             # 8. Store report in SQLite
             now_iso = datetime.now(timezone.utc).isoformat()
@@ -198,4 +221,5 @@ def make_api_handler(db_path: str, rate_limiter: RateLimiter):
 
     BoundAPIHandler.db_path = db_path
     BoundAPIHandler.rate_limiter = rate_limiter
+    BoundAPIHandler.token_rate_limiter = RateLimiter(window_seconds=60.0, max_requests=10)
     return BoundAPIHandler

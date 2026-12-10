@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import operator
 import os
 import re
 import sys
@@ -19,23 +20,23 @@ from . import attribution as attr
 from . import perf as perf_mod
 from . import quota
 from .config import Config, default_config_paths
-from .cache import _cache_dir, _dump_session, _load_session, _FILE_LIKE
+from .cache import _cache_dir, _dump_session, _load_session, _signature, _FILE_LIKE, source_path
 from .device import build_device_info
-from .ledger import Ledger, entry_key, marker_key
+from .ledger import Ledger, ScanScope, entry_key, marker_key
 from .subscriptions import subscriptions as load_subscriptions
 from .identity import Resolver, ScratchpadDecoder
-from .pricing import PriceBook, default_book
+from .pricing import PriceBook, apply_long_prompt_tier, default_book
 from .providers import provider_for, PROVIDER_LABELS, strip_vendor_prefix
 from .sources import (
     antigravity, claude, codebuddy, codex, commandcode, copilot,
     deepseek_harness, devin, grok, grok_bot, hermes, kimicode,
     mimocode, minimax, musecode, omp, openclaw, opencode, pi,
     prime_agent, qoder_ide, qodercli, qodercli_cn, qoderwork, qwen,
-    qwenwork, workbuddy, workbuddy_ai, zcode,
+    qwenwork, trae, trae_cn, workbuddy, workbuddy_ai, zcode,
 )
 from . import __version__
 from .sources.base import (AGENT_LABELS, Message, ParseError, Session, iso_utc, local_day,
-                           local_timezone_name, local_zone)
+                           local_timezone_name, local_zone, session_label)
 
 SCHEMA_VERSION = 1
 COST_NOTE = "API-equivalent cost estimated from public API prices. Not actual subscription spend."
@@ -69,6 +70,8 @@ SOURCES = {
     "prime_agent": prime_agent,
     "omp": omp,
     "deepseek_harness": deepseek_harness,
+    "trae": trae,
+    "trae_cn": trae_cn,
 }
 TOKEN_FIELDS = ("input", "output", "cache_read", "cache_write", "thinking")
 
@@ -93,6 +96,9 @@ class ScanResult:
     ledger: Optional[dict] = None
 
 
+# Agents whose session start comes from the session's own creation time.
+_START_FROM_ORIGIN = frozenset({"grok"})
+
 def scan(dirs: Optional[Dict[str, List[str]]] = None, cache=None, ledger: Optional[Ledger] = None) -> ScanResult:
     """Parse every log file. ``dirs`` maps agent -> directories (defaults to the
     standard locations, overridable with KANJO_<AGENT>_DIR).
@@ -109,9 +115,17 @@ def scan(dirs: Optional[Dict[str, List[str]]] = None, cache=None, ledger: Option
     failed: List[str] = []
     stats: Dict[str, SourceStats] = {}
     ledger = ledger or Ledger()
+    if cache is not None:
+        # usage/accounts pass only antigravity. A later cache.save() (including
+        # the one at the end of this function and the one in build_export) must
+        # not treat every other agent's rows as deleted files.
+        cache._evict_agents = None if dirs is None else set(dirs)
     seen = set()
     grouped: Dict[str, List[Session]] = {}
     grouped_paths: Dict[str, List[str]] = {}
+    scope = ScanScope()
+    if dirs is None or "antigravity" in dirs:
+        _record_app_login()
     for agent, module in SOURCES.items():
         if dirs is not None:
             roots = dirs.get(agent, [])
@@ -121,19 +135,23 @@ def scan(dirs: Optional[Dict[str, List[str]]] = None, cache=None, ledger: Option
             roots = module.roots()
         st = SourceStats(agent=agent, dirs=[r for r in roots])
         stats[agent] = st
+        scope.note_roots(agent, roots)
         for path, parent in module.discover(roots):
+            scope.note_path(agent, path)
             st.files += 1
             try:
                 session = cache.get(agent, path, parent, module.parse_file) if cache else module.parse_file(path, parent)
             except ParseError as exc:
                 st.failed += 1
                 failed.append(path)
-                ledger.note_unparsed(agent, path, error=_error_text(exc))
+                if not cache or path in getattr(cache, "modified_keys", set()) or not ledger.is_known_key(marker_key(agent, path)):
+                    ledger.note_unparsed(agent, path, error=_error_text(exc))
                 continue
             except Exception as exc:  # unknown format change: count it, never abort the scan
                 st.failed += 1
                 failed.append(path)
-                ledger.note_unparsed(agent, path, error=_error_text(exc))
+                if not cache or path in getattr(cache, "modified_keys", set()) or not ledger.is_known_key(marker_key(agent, path)):
+                    ledger.note_unparsed(agent, path, error=_error_text(exc))
                 continue
             if not session.messages:
                 m_key = marker_key(agent, path)
@@ -150,7 +168,18 @@ def scan(dirs: Optional[Dict[str, List[str]]] = None, cache=None, ledger: Option
             sessions.append(session)
             grouped.setdefault(key, []).append(session)
             grouped_paths.setdefault(key, []).append(path)
+        skipped = getattr(module, "skipped_paths", None)
+        if callable(skipped):
+            for path in skipped():
+                scope.note_path(agent, path)
+    _follow_parents(sessions)
+    if hasattr(ledger, "set_scan_scope"):
+        ledger.set_scan_scope(scope)
     modified_keys = getattr(cache, "modified_keys", None) if cache else None
+    changed = [key for key, paths in grouped_paths.items()
+               if modified_keys is None or any(path in modified_keys for path in paths)]
+    if hasattr(ledger, "prepare_updates"):
+        ledger.prepare_updates(changed)
     for key, group in grouped.items():
         # Copy before merging: ``_merge_same_id`` mutates its input, and the
         # originals still go through export dedupe one file at a time.
@@ -166,10 +195,8 @@ def scan(dirs: Optional[Dict[str, List[str]]] = None, cache=None, ledger: Option
             continue
         if session.agent == "antigravity":
             try:
-                from .antigravity_accounts import get_account_index
-                idx = get_account_index()
-                for m in session.messages:
-                    m.account = idx.attribute(session.id, m.ts) or m.account
+                from .antigravity_accounts import apply_accounts
+                apply_accounts(session, keep_known=True)
             except Exception:
                 pass
         sessions.append(session)
@@ -181,10 +208,29 @@ def scan(dirs: Optional[Dict[str, List[str]]] = None, cache=None, ledger: Option
             st.subagents += 1
         else:
             st.sessions += 1
+    _follow_parents(sessions)
     ledger.save()
     if cache:
         cache.save()
     return ScanResult(sessions=sessions, failed_files=failed, stats=stats, ledger=ledger.summary())
+
+
+def _record_app_login() -> None:
+    """Antigravity desktop app: note the signed-in account (rule 3 login record)."""
+    try:
+        from .antigravity_accounts import record_app_login
+        record_app_login()
+    except Exception:
+        pass
+
+
+def _follow_parents(sessions: List[Session]) -> None:
+    """Antigravity sub-agents take their parent's source (app or agy)."""
+    try:
+        from .antigravity_accounts import follow_parents
+        follow_parents(sessions)
+    except Exception:
+        pass
 
 
 def _error_text(exc: BaseException) -> str:
@@ -230,6 +276,7 @@ def _merge_same_id(sessions: List[Session]) -> List[Session]:
                 title=first.title,
                 cwd_counts=dict(first.cwd_counts),
                 remote_hints=dict(first.remote_hints),
+                source=first.source,
             )
             by_key[key] = first
             out[out_indices[key]] = first
@@ -246,6 +293,7 @@ def _merge_same_id(sessions: List[Session]) -> List[Session]:
         first.title = first.title or s.title
         first.branch = first.branch or s.branch
         first.subagent_of = first.subagent_of or s.subagent_of
+        first.source = first.source or s.source
     return out
 
 
@@ -356,6 +404,7 @@ def _apportion_by_weight(total: int, weights: Dict[str, float]) -> Dict[str, int
 class Agg:
     def __init__(self):
         self.cost = 0.0
+        self.credits = 0.0
         self.tokens = defaultdict(float)
         self.sessions = 0
         self.first = None
@@ -370,6 +419,7 @@ class Agg:
     def to_json(self) -> dict:
         return {
             "cost": round(self.cost, 4),
+            "credits": round(self.credits, 4),
             "tokens": _tokens(self.tokens),
             "sessions": self.sessions,
             "first_active": self.first,
@@ -382,6 +432,7 @@ class ProjectAgg(Agg):
         super().__init__()
         self.by_agent: Dict[str, Agg] = defaultdict(Agg)
         self.by_model: Dict[Tuple[str, str], Agg] = defaultdict(Agg)
+        self.by_model_by_day: Dict[Tuple[str, str, str], Agg] = defaultdict(Agg)
         self.model_estimated: Dict[Tuple[str, str], bool] = {}
         self.by_day: Dict[str, Agg] = defaultdict(Agg)
         # day -> agent -> cost, split with the same share as by_day so the parts sum to the day
@@ -392,6 +443,23 @@ class ProjectAgg(Agg):
         self.by_branch: Dict[str, Agg] = defaultdict(Agg)
         self.any_branch = False
         self.details: List[dict] = []
+
+    def add_model_day(self, day, model, agent, cost, tokens, share=1.0, credits=0.0):
+        row = self.by_model_by_day[day, model, agent]
+        row.cost += cost * share
+        row.credits += credits * share
+        for field in TOKEN_FIELDS:
+            row.tokens[field] += tokens[field] if share == 1.0 else tokens[field] * share
+
+    def model_days_json(self):
+        rows = []
+        for (day, model, agent), row in sorted(self.by_model_by_day.items()):
+            item = {"day": day, "model": model, "agent": agent, "cost": round(row.cost, 6),
+                    "tokens": _tokens(row.tokens), "estimated": self.model_estimated.get((model, agent), False)}
+            if row.credits:
+                item["credits"] = round(row.credits, 4)
+            rows.append(item)
+        return rows
 
 
 # ---- main entry -------------------------------------------------------------------
@@ -449,9 +517,13 @@ def _build_antigravity_accounts(sessions: List[Session],
 
     saved_accounts: Set[str] = set()
     try:
-        from .agy_login import get_backend
-        backend = get_backend()
-        if backend is not None:
+        from . import agy_login
+        backend = agy_login.get_backend()
+        if backend is not None and not (
+            isinstance(backend, agy_login.SecurityKeychainBackend)
+            and os.environ.get("KANJO_DATA_DIR")
+            and not os.environ.get("KANJO_AGY_LOGIN_SYNC")
+        ):
             saved_accounts = set(backend.list_saved())
     except Exception:
         saved_accounts = set()
@@ -576,6 +648,12 @@ def _build_antigravity_accounts(sessions: List[Session],
     }
 
 
+_SIG_NUMBERS = operator.attrgetter("ts", "input", "output", "cache_read", "cache_write",
+                                   "cache_write_1h", "thinking")
+_SIG_MODEL = operator.attrgetter("model")
+_SIG_BRANCH = operator.attrgetter("branch")
+
+
 def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[str]]] = None,
                  prices: Optional[PriceBook] = None, home: Optional[str] = None,
                  now: Optional[datetime] = None, scan_result: Optional[ScanResult] = None,
@@ -636,19 +714,61 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
         dt = datetime.fromtimestamp(ts)
         curr_day = dt.date().isoformat()
         start_dt = dt.replace(hour=0, minute=0, second=0, microsecond=0)
-        curr_day_start = start_dt.timestamp()
-        curr_day_end = (start_dt + timedelta(days=1)).timestamp()
+        try:
+            curr_day_start = start_dt.timestamp()
+            curr_day_end = (start_dt + timedelta(days=1)).timestamp()
+        except (OSError, OverflowError):
+            # Windows local-time conversion rejects some dates near the Unix epoch.
+            # The date from the original timestamp is already known, so skip caching it.
+            curr_day_start = curr_day_end = -1.0
         return curr_day
 
     worktree_sig = hashlib.sha1(f"{sorted(resolver._worktrees.items())}".encode("utf-8")).hexdigest()
-    config_sig = hashlib.sha1(f"{config.dominant_threshold}:{sorted(config.aliases.items())}:{sorted(config.overrides.items())}:{sorted(config.exclude)}:{config.source}:{prices.sig}".encode("utf-8")).hexdigest()
+    config_sig = hashlib.sha1(f"model-days-v1:{config.dominant_threshold}:{sorted(config.aliases.items())}:{sorted(config.overrides.items())}:{sorted(config.exclude)}:{config.source}:{prices.sig}".encode("utf-8")).hexdigest()
+
+    # A cached decision names project ids, so it also depends on which project
+    # each of the session's paths resolves to now (a remote added or changed
+    # turns a path id into a remote id). Taken right after prewarm, before any
+    # decision runs, so it is the same whether or not decisions come from cache.
+    identity_sigs: Dict[int, str] = {}
+    if attr_cache is not None:
+        fast_resolved = resolver._fast_resolve_cache
+        for unit in units:
+            top = unit.top
+            seen_paths = set(top.cwd_counts)
+            for call in top.tool_paths:
+                for p in call:
+                    r = norm_memo.get(p)
+                    if r is None:
+                        r = dirname(p) if search_file_like(p) else p
+                    seen_paths.add(r)
+            pairs = []
+            for p in sorted(seen_paths):
+                proj = fast_resolved.get((p, False))
+                if proj is not None:
+                    pairs.append(p + "\0" + proj.id)
+            identity_sigs[id(top)] = "%s:%s" % (
+                worktree_sig, hashlib.sha1("\n".join(pairs).encode("utf-8")).hexdigest())
 
     def _unit_sig(unit) -> str:
+        # Everything the cached aggregate and detail are built from: message
+        # tokens can be rewritten in place (OpenCode) and titles change later.
+        # hash() of ints and floats does not depend on PYTHONHASHSEED; strings go
+        # through sha1.
         s_list = [unit.top] + unit.subs
-        return ";".join("%s:%d:%s:%s" % (s.id, len(s.messages), s.started, s.ended) for s in s_list)
+        top = unit.top
+        parts = [repr((top.title, top.cwd, top.branch, top.origin_ts))]
+        for s in s_list:
+            msgs = s.messages
+            parts.append("%d\0%s\0%s" % (hash(tuple(map(_SIG_NUMBERS, msgs))),
+                                          "\0".join(map(str, map(_SIG_MODEL, msgs))),
+                                          "\0".join(map(str, map(_SIG_BRANCH, msgs)))))
+        return ";".join("%s:%d:%s:%s" % (s.id, len(s.messages), s.started, s.ended) for s in s_list) + \
+            ";" + hashlib.sha1("\n".join(parts).encode("utf-8")).hexdigest()
 
     for unit in units:
-        dec_data = attr_cache.get(unit.top, worktree_sig, config_sig) if attr_cache is not None else None
+        unit_wt_sig = identity_sigs.get(id(unit.top), worktree_sig)
+        dec_data = attr_cache.get(unit.top, unit_wt_sig, config_sig) if attr_cache is not None else None
         if dec_data is not None:
             decision = attr.Decision(kind=dec_data["kind"],
                                      shares=[tuple(x) for x in dec_data["shares"]],
@@ -675,11 +795,12 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
                     "scores": decision.scores,
                     "paths": added_paths,
                 }
-                attr_cache.put(unit.top, dec_data, worktree_sig, config_sig)
+                attr_cache.put(unit.top, dec_data, unit_wt_sig, config_sig)
         unique_sessions += 1
         agent = unit.top.agent
         msgs = unit.messages
         unit_cost = 0.0
+        unit_credits = sum(m.credits for m in msgs)
         unit_tokens = {k: 0 for k in TOKEN_FIELDS}
         model_cost: Dict[str, float] = defaultdict(float)
         if msgs:
@@ -692,6 +813,12 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
         else:
             unit_started = None
             unit_ended = None
+        # Grok print-mode sessions record one priced turn at the very end, so the
+        # first message time is the end time. Its summary.json created_at (origin_ts)
+        # is when the session really began.
+        if (agent in _START_FROM_ORIGIN and unit_started is not None
+                and unit.top.origin_ts is not None and unit.top.origin_ts < unit_started):
+            unit_started = unit.top.origin_ts
 
         if len(decision.shares) == 1:
             target, share = decision.shares[0]
@@ -709,13 +836,16 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
             if u_data is not None and dec_data.get("unit_sig") == u_sig:
                 u_cost = u_data["cost"]
                 u_tok = u_data["tokens"]
+                u_credits = u_data.get("credits", 0.0)
                 totals.cost += u_cost
+                totals.credits += u_credits
                 for k in TOKEN_FIELDS:
                     totals.tokens[k] += u_tok[k]
                 for day in u_data["days"]:
                     totals.add_day(day)
 
                 agg.cost += u_cost
+                agg.credits += u_credits
                 agg.sessions += 1
                 for k in TOKEN_FIELDS:
                     agg.tokens[k] += u_tok[k]
@@ -725,6 +855,7 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
                 if not is_bucket:
                     a = agg.by_agent[agent]
                     a.cost += u_cost
+                    a.credits += u_credits
                     a.sessions += 1
                     for k in TOKEN_FIELDS:
                         a.tokens[k] += u_tok[k]
@@ -743,6 +874,7 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
                         m_tok = item[2]
                         m_est = item[3]
                         m_costs = item[4] if len(item) > 4 else None
+                        m_credits = item[5] if len(item) > 5 else 0.0
                         mk = (model, agent)
                         curr_ma = agg.by_model[mk]
                         if m_costs:
@@ -750,15 +882,19 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
                                 curr_ma.cost += c
                         else:
                             curr_ma.cost += m_cost
+                        curr_ma.credits += m_credits
                         curr_ma_tok = curr_ma.tokens
                         for k in TOKEN_FIELDS:
                             curr_ma_tok[k] += m_tok[k]
                         if m_est:
                             agg.model_estimated[mk] = True
 
-                    for day, d_cost, d_tok in u_data.get("by_day", ()):
+                    for item in u_data.get("by_day", ()):
+                        day, d_cost, d_tok = item[0], item[1], item[2]
+                        d_credits = item[3] if len(item) > 3 else 0.0
                         curr_da = agg.by_day[day]
                         curr_da.cost += d_cost
+                        curr_da.credits += d_credits
                         curr_da_tok = curr_da.tokens
                         for k in TOKEN_FIELDS:
                             curr_da_tok[k] += d_tok[k]
@@ -768,11 +904,18 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
                 detail = dict(u_data["detail"])
                 detail["attribution"] = kind
                 agg.details.append(detail)
+                for item in u_data["model_days"]:
+                    day, model, cost, tokens, estimated = item[:5]
+                    agg.add_model_day(day, model, agent, cost, tokens,
+                                      credits=item[5] if len(item) > 5 else 0.0)
+                    if estimated:
+                        agg.model_estimated[model, agent] = True
                 continue
 
             branches_seen = set()
-            cached_models = defaultdict(lambda: [0.0, {k: 0 for k in TOKEN_FIELDS}, False, []])
-            cached_days = defaultdict(lambda: [0.0, {k: 0 for k in TOKEN_FIELDS}])
+            cached_models = defaultdict(lambda: [0.0, {k: 0 for k in TOKEN_FIELDS}, False, [], 0.0])
+            cached_days = defaultdict(lambda: [0.0, {k: 0 for k in TOKEN_FIELDS}, 0.0])
+            model_days = defaultdict(Agg)
             cached_branches = defaultdict(float)
             any_branch = False
             u_inp = u_outp = u_cr = u_cw = u_th = 0
@@ -825,12 +968,10 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
                 elif cw1:
                     w1 = min(max(cw1, 0), cw)
                     cost = (inp * p_in + outp * p_out + cr * p_cr + (cw - w1) * p_cw + w1 * p_w1) / 1e6
-                    if tier and inp + cr + cw > tier[0]:
-                        cost *= tier[1]
                 else:
                     cost = (inp * p_in + outp * p_out + cr * p_cr + cw * p_cw) / 1e6
-                    if tier and inp + cr + cw > tier[0]:
-                        cost *= tier[1]
+                if tier:
+                    cost = apply_long_prompt_tier(cost, tier, inp + cr + cw, outp * p_out / 1e6)
 
                 day = get_day(ts)
                 if day != prev_day:
@@ -865,6 +1006,7 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
                 cd[1]["cache_read"] += cr
                 cd[1]["cache_write"] += cw
                 cd[1]["thinking"] += th
+                cd[2] += m.credits
 
                 if model != "<synthetic>":
                     model_cost[model] += cost
@@ -876,10 +1018,20 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
                     cm[1]["cache_write"] += cw
                     cm[1]["thinking"] += th
                     cm[3].append(cost)
+                    cm[4] += m.credits
                     if est:
                         cm[2] = True
+                    model_day = model_days[day, model]
+                    model_day.cost += cost
+                    model_day.credits += m.credits
+                    model_day.tokens["input"] += inp
+                    model_day.tokens["output"] += outp
+                    model_day.tokens["cache_read"] += cr
+                    model_day.tokens["cache_write"] += cw
+                    model_day.tokens["thinking"] += th
                     if not is_bucket:
                         curr_ma.cost += cost
+                        curr_ma.credits += m.credits
                         ma_inp += inp
                         ma_outp += outp
                         ma_cr += cr
@@ -894,6 +1046,7 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
 
                 if not is_bucket:
                     curr_da.cost += cost
+                    curr_da.credits += m.credits
                     curr_agent_cost[agent] += cost
                     da_inp += inp
                     da_outp += outp
@@ -933,6 +1086,7 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
             unit_tokens["thinking"] = u_th
 
             totals.cost += unit_cost
+            totals.credits += unit_credits
             totals.tokens["input"] += u_inp
             totals.tokens["output"] += u_outp
             totals.tokens["cache_read"] += u_cr
@@ -940,6 +1094,7 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
             totals.tokens["thinking"] += u_th
 
             agg.cost += unit_cost
+            agg.credits += unit_credits
             agg.sessions += 1
             agg.tokens["input"] += u_inp
             agg.tokens["output"] += u_outp
@@ -949,6 +1104,7 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
             if not is_bucket:
                 a = agg.by_agent[agent]
                 a.cost += unit_cost
+                a.credits += unit_credits
                 a.sessions += 1
                 a.tokens["input"] += u_inp
                 a.tokens["output"] += u_outp
@@ -961,13 +1117,14 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
             detail = {
                 "id": unit.top.id,
                 "agent": agent,
-                "label": AGENT_LABELS.get(agent, agent),
+                "label": session_label(agent, unit.top.source),
                 "started": iso_utc(unit_started if unit_started is not None else unit.started),
                 "ended": iso_utc(unit_ended if unit_ended is not None else unit.ended),
                 "cwd": unit.top.cwd,
                 "branch": unit.top.branch,
                 "models": models,
                 "cost": round(unit_cost, 4),
+                "credits": round(unit_credits, 4),
                 "tokens": _tokens(unit_tokens),
                 "share": 1.0,
                 "attribution": kind,
@@ -975,20 +1132,27 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
                 "title": unit.top.title,
             }
             agg.details.append(detail)
+            for (day, model), row in model_days.items():
+                agg.add_model_day(day, model, agent, row.cost, row.tokens, credits=row.credits)
+                if cached_models[model][2]:
+                    agg.model_estimated[model, agent] = True
             if attr_cache is not None and dec_data is not None:
                 new_u_data = {
                     "cost": unit_cost,
+                    "credits": unit_credits,
                     "tokens": dict(unit_tokens),
                     "days": list(cached_days.keys()),
-                    "by_day": [(day, cached_days[day][0], cached_days[day][1]) for day in cached_days],
-                    "models": [(m, cached_models[m][0], cached_models[m][1], cached_models[m][2], cached_models[m][3]) for m in cached_models],
+                    "by_day": [(day, cached_days[day][0], cached_days[day][1], cached_days[day][2]) for day in cached_days],
+                    "models": [(m, cached_models[m][0], cached_models[m][1], cached_models[m][2], cached_models[m][3], cached_models[m][4]) for m in cached_models],
+                    "model_days": [(day, model, row.cost, row.tokens, cached_models[model][2], row.credits)
+                                   for (day, model), row in model_days.items()],
                     "branches": list(cached_branches.items()),
                     "any_branch": any_branch,
                     "detail": detail,
                 }
                 dec_data["unit_sig"] = u_sig
                 dec_data["unit_agg"] = new_u_data
-                attr_cache.put(unit.top, dec_data, worktree_sig, config_sig)
+                attr_cache.put(unit.top, dec_data, unit_wt_sig, config_sig)
         else:
             priced = []
             for m in msgs:
@@ -1007,6 +1171,7 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
                     model_cost[m.model] += cost
                 totals.add_day(day)
             totals.cost += unit_cost
+            totals.credits += unit_credits
             for k in TOKEN_FIELDS:
                 totals.tokens[k] += unit_tokens[k]
 
@@ -1024,25 +1189,35 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
                     kind = decision.kind
                 s_tokens = {k: split_tokens[k][idx] for k in TOKEN_FIELDS}
                 s_cost = unit_cost * share
+                s_credits = unit_credits * share
                 agg.cost += s_cost
+                agg.credits += s_credits
                 agg.sessions += 1
                 for k in TOKEN_FIELDS:
                     agg.tokens[k] += s_tokens[k]
                 if target not in buckets:
                     a = agg.by_agent[agent]
                     a.cost += s_cost
+                    a.credits += s_credits
                     a.sessions += 1
                     for k in TOKEN_FIELDS:
                         a.tokens[k] += s_tokens[k]
                 branches_seen = set()
                 for m, cost, estimated, day in priced:
                     agg.add_day(day)
+                    if m.model != "<synthetic>":
+                        agg.add_model_day(day, m.model, agent, cost,
+                                          {field: getattr(m, field) for field in TOKEN_FIELDS}, share,
+                                          credits=m.credits)
+                        if estimated:
+                            agg.model_estimated[m.model, agent] = True
                     if target in buckets:
                         continue
                     if m.model != "<synthetic>":
                         mk = (m.model, agent)
                         ma = agg.by_model[mk]
                         ma.cost += cost * share
+                        ma.credits += m.credits * share
                         ma.tokens["input"] += m.input * share
                         ma.tokens["output"] += m.output * share
                         ma.tokens["cache_read"] += m.cache_read * share
@@ -1051,6 +1226,7 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
                         agg.model_estimated[mk] = agg.model_estimated.get(mk, False) or estimated
                     da = agg.by_day[day]
                     da.cost += cost * share
+                    da.credits += m.credits * share
                     agg.by_day_agent[day][agent] += cost * share
                     agg.by_day_agent_tokens[day][agent] += (m.input + m.output + m.cache_read + m.cache_write) * share
                     da.tokens["input"] += m.input * share
@@ -1069,13 +1245,14 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
                 agg.details.append({
                     "id": unit.top.id,
                     "agent": agent,
-                    "label": AGENT_LABELS.get(agent, agent),
+                    "label": session_label(agent, unit.top.source),
                     "started": iso_utc(unit_started if unit_started is not None else unit.started),
                     "ended": iso_utc(unit_ended if unit_ended is not None else unit.ended),
                     "cwd": unit.top.cwd,
                     "branch": unit.top.branch,
                     "models": models,
                     "cost": round(s_cost, 4),
+                    "credits": round(s_credits, 4),
                     "tokens": _tokens(s_tokens),
                     "share": 1.0 if target in buckets else round(share, 6),
                     "attribution": kind,
@@ -1096,18 +1273,21 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
         doc.update(agg.to_json())
         doc["by_agent"] = sorted(
             ({"agent": a, "label": AGENT_LABELS.get(a, a), "cost": round(v.cost, 4),
+              "credits": round(v.credits, 4),
               "tokens": _tokens(v.tokens), "sessions": v.sessions} for a, v in agg.by_agent.items()),
             key=lambda d: (-d["cost"], d["agent"]))
         doc["by_model"] = sorted(
-            ({"model": model, "agent": agent, "cost": round(v.cost, 4), "tokens": _tokens(v.tokens),
+            ({"model": model, "agent": agent, "cost": round(v.cost, 4), "credits": round(v.credits, 4),
+              "tokens": _tokens(v.tokens),
               "estimated": bool(agg.model_estimated.get((model, agent)))}
              for (model, agent), v in agg.by_model.items()),
             key=lambda d: (-d["cost"], d["model"], d["agent"]))
+        doc["by_model_by_day"] = agg.model_days_json()
         doc["by_day"] = []
         for day, v in sorted(agg.by_day.items()):
             day_tokens = _tokens(v.tokens)["total"]
             doc["by_day"].append({
-                "day": day, "cost": round(v.cost, 4), "tokens": day_tokens,
+                "day": day, "cost": round(v.cost, 4), "credits": round(v.credits, 4), "tokens": day_tokens,
                 "by_agent": {a: round(c, 4) for a, c in sorted(agg.by_day_agent[day].items())},
                 "by_agent_tokens": _apportion_by_weight(day_tokens, agg.by_day_agent_tokens[day]),
             })
@@ -1120,6 +1300,7 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
 
     def bucket_json(agg: ProjectAgg) -> dict:
         doc = agg.to_json()
+        doc["by_model_by_day"] = agg.model_days_json()
         doc["sessions_detail"] = sorted(agg.details, key=lambda d: d["started"] or "", reverse=True)
         return doc
 
@@ -1210,14 +1391,29 @@ def build_export(config: Optional[Config] = None, dirs: Optional[Dict[str, List[
 
 MOBILE_TOP_LEVEL_KEYS = ("schema_version", "generated_at", "generated_by", "timezone", "currency",
                          "cost_note", "quota_windows", "subscriptions", "totals")
-MOBILE_PROJECT_KEYS = ("id", "name", "cost", "tokens", "sessions", "first_active", "last_active",
+MOBILE_PROJECT_KEYS = ("id", "name", "cost", "credits", "tokens", "sessions", "first_active", "last_active",
                        "by_agent", "by_model", "by_day", "sessions_detail")
-MOBILE_BUCKET_KEYS = ("cost", "tokens", "sessions", "first_active", "last_active", "sessions_detail")
+MOBILE_BUCKET_KEYS = ("cost", "credits", "tokens", "sessions", "first_active", "last_active", "sessions_detail")
 
 
-def mobile_project_id(project_id: str) -> str:
-    """Stable opaque id so the phone can key rows without seeing the remote/path."""
-    return hashlib.sha256(project_id.encode("utf-8")).hexdigest()[:12]
+def private_quota_windows(windows: dict, family: bool = False) -> dict:
+    """Keep only documented quota fields in off-machine reports."""
+    keys = {"weekly_resets_at", "weekly_window_hours", "weekly_used_percent",
+            "five_hour_resets_at", "five_hour_window_hours", "five_hour_used_percent", "source"}
+    extra_keys = {"id", "title", "label", "used_percent", "resets_at", "window_hours"}
+    result = {}
+    for agent, entry in windows.items():
+        if not quota.has_weekly_reset(entry):
+            continue  # CONTRACT.md §2: never ship an entry without weekly_resets_at
+        clean = {k: v for k, v in entry.items() if k in keys}
+        if isinstance(entry.get("extra_windows"), list):
+            clean["extra_windows"] = [
+                {("label" if family and k == "title" else k): v
+                 for k, v in extra.items() if k in extra_keys}
+                for extra in entry["extra_windows"] if isinstance(extra, dict)
+            ]
+        result[agent] = clean
+    return result
 
 
 def mobile_session(session: dict) -> dict:
@@ -1227,6 +1423,7 @@ def mobile_session(session: dict) -> dict:
         "started": session["started"],
         "ended": session["ended"],
         "cost": session["cost"],
+        "credits": session.get("credits", 0.0),
         "tokens": {"total": session["tokens"]["total"]},
         "models": list(session.get("models") or []),
     }
@@ -1236,27 +1433,43 @@ def mobile_sessions(agg: dict) -> list:
     return [mobile_session(s) for s in agg.get("sessions_detail", [])]
 
 
+def mobile_model_days(aggregate: dict, trimmed: dict) -> None:
+    if "by_model_by_day" not in aggregate:
+        return
+    keys = ("day", "agent", "model", "cost", "credits", "tokens", "estimated")
+    trimmed["by_model_by_day"] = [
+        {key: row[key] for key in keys if key in row}
+        for row in aggregate["by_model_by_day"]
+    ]
+
+
 def mobile_document(doc: dict, hide_project_names: bool = False) -> dict:
     """Trim a full export document down to the CONTRACT.md section 11 phone snapshot."""
     projects = []
     for index, project in enumerate(doc["projects"], 1):
-        trimmed = {key: project[key] for key in MOBILE_PROJECT_KEYS}
+        # credits 是后加的字段：复用旧版 export-last.json 时补 0。
+        trimmed = {key: project[key] for key in MOBILE_PROJECT_KEYS if key in project}
+        trimmed["credits"] = project.get("credits", 0.0)
         trimmed["sessions_detail"] = mobile_sessions(project)
+        mobile_model_days(project, trimmed)
+        trimmed["id"] = "project-%d" % index
         if hide_project_names:
-            trimmed["id"] = mobile_project_id(project["id"])
             trimmed["name"] = "Project %d" % index
         projects.append(trimmed)
 
     buckets = doc["buckets"]
     mobile_buckets = {
-        "unattributed": {key: buckets["unattributed"][key] for key in MOBILE_BUCKET_KEYS},
-        "excluded": {key: buckets["excluded"][key] for key in MOBILE_BUCKET_KEYS},
+        "unattributed": {key: buckets["unattributed"][key] for key in MOBILE_BUCKET_KEYS if key in buckets["unattributed"]},
+        "excluded": {key: buckets["excluded"][key] for key in MOBILE_BUCKET_KEYS if key in buckets["excluded"]},
         "parse_failed": {"sessions": buckets["parse_failed"]["sessions"]},
     }
     for name in ("unattributed", "excluded"):
+        mobile_buckets[name]["credits"] = buckets[name].get("credits", 0.0)
         mobile_buckets[name]["sessions_detail"] = mobile_sessions(buckets[name])
+        mobile_model_days(buckets[name], mobile_buckets[name])
 
     mobile = {key: doc[key] for key in MOBILE_TOP_LEVEL_KEYS}
+    mobile["quota_windows"] = private_quota_windows(mobile["quota_windows"])
     if "subscriptions" in mobile and isinstance(mobile["subscriptions"], dict):
         clean_subs = {}
         for agent, sub in mobile["subscriptions"].items():
@@ -1278,6 +1491,9 @@ def check_invariants(doc: dict, tolerance: float = 0.01) -> List[str]:
     cost = sum(p["cost"] for p in parts)
     if abs(doc["totals"]["cost"] - cost) > tolerance:
         problems.append("cost: totals %.4f != parts %.4f" % (doc["totals"]["cost"], cost))
+    credits = sum(p.get("credits", 0.0) for p in parts)
+    if abs(doc["totals"].get("credits", 0.0) - credits) > tolerance:
+        problems.append("credits: totals %.4f != parts %.4f" % (doc["totals"].get("credits", 0.0), credits))
     for k in ("input", "output", "cache_read", "cache_write", "thinking", "total"):
         s = sum(p["tokens"][k] for p in parts)
         if doc["totals"]["tokens"][k] != s:
@@ -1304,25 +1520,27 @@ def check_invariants(doc: dict, tolerance: float = 0.01) -> List[str]:
 def source_fingerprint(dirs: Optional[Dict[str, List[str]]] = None,
                        config: Optional[Config] = None) -> str:
     """Stat fingerprint of all source log files/dbs + config files."""
-    items = []
+    items = [("__export_layout__", "model-days-v2", 0)]
+    if dirs is None or "antigravity" in dirs:
+        # The record decides app accounts: note the current login first, then
+        # fingerprint the file so a new line invalidates cached exports.
+        _record_app_login()
+        try:
+            from .antigravity_accounts import app_logins_path
+            rec = app_logins_path()
+            st_rec = os.stat(rec)
+            items.append((rec, st_rec.st_size, st_rec.st_mtime_ns))
+        except OSError:
+            items.append(("__agy_app_logins__", None, None))
+        except Exception:
+            pass
+    backing_files = defaultdict(list)
     for agent, module in SOURCES.items():
-        if dirs is not None:
-            roots = dirs.get(agent, [])
-        else:
-            roots = module.roots()
+        roots = dirs.get(agent, []) if dirs is not None else module.roots()
         for path, parent in module.discover(roots):
-            try:
-                st = os.stat(path)
-                items.append((path, st.st_size, st.st_mtime_ns))
-            except OSError:
-                items.append((path, None, None))
-            if path.endswith((".db", ".sqlite", ".sqlite3")):
-                extra = path + "-wal"
-                try:
-                    st_extra = os.stat(extra)
-                    items.append((extra, st_extra.st_size, st_extra.st_mtime_ns))
-                except OSError:
-                    pass
+            backing_files[source_path(path)].append((agent, path, parent))
+    for path, sessions in backing_files.items():
+        items.append((path, _signature(path), sorted(sessions, key=lambda s: (s[0], s[1], s[2] or ""))))
 
     cfg = config or Config()
     config_paths = []
@@ -1332,10 +1550,13 @@ def source_fingerprint(dirs: Optional[Dict[str, List[str]]] = None,
     if cfg.source:
         config_paths.append(os.path.join(os.path.dirname(cfg.source), "overrides.json"))
 
-    claude_cfg = os.environ.get("KANJO_CLAUDE_CONFIG") or os.path.expanduser("~/.claude.json")
-    config_paths.append(claude_cfg)
+    claude_cfg = os.environ.get("KANJO_CLAUDE_CONFIG")
+    if claude_cfg:
+        config_paths.append(os.path.expanduser(claude_cfg))
+    elif not os.environ.get("KANJO_DATA_DIR"):
+        config_paths.append(os.path.expanduser("~/.claude.json"))
 
-    t_dir = os.environ.get("KANJO_TOKEI_DIR") or os.path.expanduser("~/.tokei")
+    t_dir = quota.tokei_dir()
     config_paths.append(os.path.join(t_dir, "codex_quota_cache.json"))
     config_paths.append(os.path.join(t_dir, "grok_quota_cache.json"))
 
@@ -1391,11 +1612,20 @@ def source_fingerprint(dirs: Optional[Dict[str, List[str]]] = None,
                 items.append(("__agy_saved_logins__", ",".join(sorted(saved_list)), 0))
     except Exception:
         pass
-    items.sort(key=lambda x: str(x[0]))
+    rows = sorted(json.dumps(row, separators=(",", ":")) for row in items)
     h = hashlib.sha256()
-    for row in items:
-        h.update(("%s:%s:%s;" % (row[0], row[1], row[2])).encode("utf-8"))
+    for row in rows:
+        h.update(row.encode("ascii"))
+        h.update(b"\n")
     return h.hexdigest()
+
+
+def _drop_unreset_quota_windows(doc: dict) -> None:
+    """A cached doc written by an older build may hold an entry without weekly_resets_at."""
+    windows = doc.get("quota_windows")
+    if isinstance(windows, dict):
+        doc["quota_windows"] = {agent: entry for agent, entry in windows.items()
+                                if quota.has_weekly_reset(entry)}
 
 
 def load_fast_export(fingerprint: Optional[str], directory: Optional[str] = None,
@@ -1418,6 +1648,7 @@ def load_fast_export(fingerprint: Optional[str], directory: Optional[str] = None
             return None
         doc = payload.get("doc")
         if isinstance(doc, dict):
+            _drop_unreset_quota_windows(doc)
             return doc
     except (OSError, ValueError):
         pass
@@ -1455,12 +1686,20 @@ _PUBLIC_SUMMARY_STRIP_SUFFIXES_RE = re.compile(
 )
 
 
+_MODEL_FILE_RE = re.compile(r"^(?:[/~\\]|[A-Za-z]:[/\\])|\\|\.(?:gguf|bin|safetensors)$", re.IGNORECASE)
+_MODEL_FILE_EXT_RE = re.compile(r"\.(?:gguf|bin|safetensors)$", re.IGNORECASE)
+
+
 def _public_model_name(raw_model: Optional[str], agent: str, prices: PriceBook) -> Optional[str]:
     if not raw_model or raw_model == "<synthetic>":
         return None
     model_id, estimated = prices.resolve(raw_model, agent)
     if model_id and not estimated:
         return strip_vendor_prefix(model_id)
+    if _MODEL_FILE_RE.search(raw_model.strip()):
+        # A local server reports the model file path: keep only the file name.
+        name = _MODEL_FILE_EXT_RE.sub("", re.split(r"[/\\]", raw_model.strip())[-1])
+        return name or None
     name = strip_vendor_prefix(raw_model)
     while True:
         m = _PUBLIC_SUMMARY_STRIP_SUFFIXES_RE.search(name)
@@ -1468,6 +1707,31 @@ def _public_model_name(raw_model: Optional[str], agent: str, prices: PriceBook) 
             break
         name = name[:m.start()]
     return name
+
+
+def _reconcile_costs(items: List[dict], period_cost_usd: float, tokens: Callable[[dict], int]) -> None:
+    """Make the rounded ``cost_usd`` of ``items`` add up to ``period_cost_usd``.
+
+    The rounding residual goes to the costliest item. A negative residual larger
+    than that item is taken from the next ones, so no item drops below zero.
+    """
+    if not items:
+        return
+    diff = round(period_cost_usd - round(sum(x["cost_usd"] for x in items), 2), 2)
+    if diff == 0:
+        return
+    ordered = sorted(items, key=lambda x: (x["cost_usd"], tokens(x)), reverse=True)
+    if diff > 0:
+        ordered[0]["cost_usd"] = round(ordered[0]["cost_usd"] + diff, 2)
+        return
+    for item in ordered:
+        take = min(item["cost_usd"], -diff)
+        if take <= 0:
+            continue
+        item["cost_usd"] = round(item["cost_usd"] - take, 2)
+        diff = round(diff + take, 2)
+        if diff >= 0:
+            break
 
 
 class PublicPeriodAgg:
@@ -1554,12 +1818,7 @@ class PublicPeriodAgg:
                 "cost_usd": round(data["cost"], 2),
                 "models": p_models[:5],
             })
-        if provider_items:
-            sum_prov_cost = round(sum(p["cost_usd"] for p in provider_items), 2)
-            diff = round(period_cost_usd - sum_prov_cost, 2)
-            if diff != 0:
-                largest = max(provider_items, key=lambda x: (x["tokens"]["total"], x["cost_usd"]))
-                largest["cost_usd"] = round(largest["cost_usd"] + diff, 2)
+        _reconcile_costs(provider_items, period_cost_usd, lambda x: x["tokens"]["total"])
         provider_items.sort(key=lambda x: (-x["tokens"]["total"], -x["cost_usd"], x["provider"]))
 
         agent_items = []
@@ -1570,12 +1829,7 @@ class PublicPeriodAgg:
                 "tokens_total": data["tokens_total"],
                 "cost_usd": round(data["cost"], 2),
             })
-        if agent_items:
-            sum_agent_cost = round(sum(a["cost_usd"] for a in agent_items), 2)
-            diff = round(period_cost_usd - sum_agent_cost, 2)
-            if diff != 0:
-                largest = max(agent_items, key=lambda x: (x["tokens_total"], x["cost_usd"]))
-                largest["cost_usd"] = round(largest["cost_usd"] + diff, 2)
+        _reconcile_costs(agent_items, period_cost_usd, lambda x: x["tokens_total"])
         agent_items.sort(key=lambda x: (-x["tokens_total"], -x["cost_usd"], x["agent"]))
 
         model_items = []
@@ -1621,18 +1875,6 @@ def _aggregate_public_summary_data(config: Optional[Config] = None, dirs: Option
     sessions = dedupe(result.sessions)
     units = build_units(sessions)
 
-    if repo_cache is None and cache is not None:
-        repo_cache = getattr(cache, "repo_cache", None)
-    worktree_cache = getattr(cache, "worktree_cache", None) if cache is not None else None
-    attr_cache = getattr(cache, "attr_cache", None) if cache is not None else None
-
-    resolver = Resolver(aliases=config.aliases, home=home, fs_root=fs_root,
-                        repo_cache=repo_cache, worktree_cache=worktree_cache)
-    scratch = ScratchpadDecoder(fs_root=fs_root)
-    for s in sessions:
-        for path, remote in s.remote_hints.items():
-            resolver.add_remote_hint(path, remote)
-
     tz_name = local_timezone_name()
     tz = local_zone(tz_name)
 
@@ -1641,43 +1883,12 @@ def _aggregate_public_summary_data(config: Optional[Config] = None, dirs: Option
     weeks: Dict[str, PublicPeriodAgg] = {}
     days: Dict[str, PublicPeriodAgg] = {}
 
-    worktree_sig = hashlib.sha1(f"{sorted(resolver._worktrees.items())}".encode("utf-8")).hexdigest()
-    config_sig = hashlib.sha1(f"{config.dominant_threshold}:{sorted(config.aliases.items())}:{sorted(config.overrides.items())}:{sorted(config.exclude)}:{config.source}:{prices.sig}".encode("utf-8")).hexdigest()
-
-    def _unit_sig(unit) -> str:
-        s_list = [unit.top] + unit.subs
-        return ";".join("%s:%d:%s:%s" % (s.id, len(s.messages), s.started, s.ended) for s in s_list)
-
     for unit in units:
-        dec_data = attr_cache.get(unit.top, worktree_sig, config_sig) if attr_cache is not None else None
-        if dec_data is not None:
-            decision = attr.Decision(kind=dec_data["kind"],
-                                     shares=[tuple(x) for x in dec_data["shares"]],
-                                     scores=dec_data.get("scores", {}))
-            cached_paths = dec_data.get("paths")
-            if cached_paths:
-                for pid, paths in cached_paths.items():
-                    proj = resolver.project(pid)
-                    if proj is not None:
-                        for p in paths:
-                            proj.add_path(p)
-        else:
-            resolver._hint_paths_added = []
-            decision = attr.decide(unit.top, resolver, scratch, config)
-            added_paths = {}
-            if resolver._hint_paths_added:
-                for pid, p in resolver._hint_paths_added:
-                    added_paths.setdefault(pid, []).append(p)
-            resolver._hint_paths_added = None
-            if attr_cache is not None:
-                dec_data = {
-                    "kind": decision.kind,
-                    "shares": decision.shares,
-                    "scores": decision.scores,
-                    "paths": added_paths,
-                }
-                attr_cache.put(unit.top, dec_data, worktree_sig, config_sig)
-        if decision.kind == "excluded":
+        # Only exclusion matters here, and it depends on the cwd alone
+        # (attribution.decide). Project decisions belong to build_export, which
+        # makes them after prewarm; this path never reads or writes that cache.
+        rule = config.match_override(unit.top.cwd)
+        if rule is not None and rule[0] == "exclude":
             continue
 
         effective_filter_accounts = filter_accounts
@@ -1820,6 +2031,16 @@ def build_family_report(config: Optional[Config] = None, dirs: Optional[Dict[str
         cleaned_entry = dict(entry)
         if agent == "antigravity" and filter_accounts is not None:
             live_email = cleaned_entry.get("email") or cleaned_entry.get("user_email")
+            if not live_email and cleaned_entry.get("source") == "live":
+                # quota_windows drops the email; the live reading it used is in
+                # the quota cache it just wrote (no network here).
+                try:
+                    from .quota_fetch import fetch_all_quotas
+                    raw = fetch_all_quotas(now=now.timestamp(), no_network=True).get("antigravity") or {}
+                    found = raw.get("email") or raw.get("user_email")
+                    live_email = found.strip() if isinstance(found, str) and found.strip() else None
+                except Exception:
+                    live_email = None
             if not live_email:
                 try:
                     from .antigravity_accounts import get_account_index
@@ -1842,6 +2063,8 @@ def build_family_report(config: Optional[Config] = None, dirs: Optional[Dict[str
                     cleaned_ew.append(ew)
             cleaned_entry["extra_windows"] = cleaned_ew
         qw_clean[agent] = cleaned_entry
+
+    qw_clean = private_quota_windows(qw_clean, family=True)
 
     subs = load_subscriptions(config.subscriptions, directory=tokei_dir, now=now,
                               timezone_name=tz_name,
@@ -1897,6 +2120,12 @@ def check_public_summary_invariants(doc: dict, tolerance: float = 0.01) -> List[
         if agent_tokens_sum != p_tokens["total"]:
             problems.append("%s: by_agent tokens_total %d != tokens.total %d"
                             % (pk, agent_tokens_sum, p_tokens["total"]))
+
+        for name, field_name in (("by_provider", "provider"), ("by_agent", "agent")):
+            for item in p.get(name, []):
+                if item.get("cost_usd", 0.0) < 0:
+                    problems.append("%s: %s %s cost_usd %.2f < 0"
+                                    % (pk, name, item.get(field_name, "unknown"), item["cost_usd"]))
 
         prov_cost = sum(prov["cost_usd"] for prov in p["by_provider"])
         if abs(prov_cost - p["cost_usd"]) > tolerance + 1e-6:
@@ -1965,6 +2194,7 @@ def load_fast_public_summary(fingerprint: str, directory: Optional[str] = None,
             return None
         doc = payload.get("doc")
         if isinstance(doc, dict):
+            _drop_unreset_quota_windows(doc)
             return doc
     except (OSError, ValueError):
         pass
@@ -2028,6 +2258,12 @@ def check_family_report_invariants(doc: dict, tolerance: float = 0.01) -> List[s
         if agent_tokens_sum != p_tokens.get("total", 0):
             problems.append("%s: by_agent tokens_total %d != tokens.total %d"
                             % (pk, agent_tokens_sum, p_tokens.get("total", 0)))
+
+        for name, field_name in (("by_provider", "provider"), ("by_agent", "agent")):
+            for item in p.get(name, []):
+                if item.get("cost_usd", 0.0) < 0:
+                    problems.append("%s: %s %s cost_usd %.2f < 0"
+                                    % (pk, name, item.get(field_name, "unknown"), item["cost_usd"]))
 
         prov_cost = sum(prov.get("cost_usd", 0.0) for prov in p.get("by_provider", []))
         if abs(prov_cost - p.get("cost_usd", 0.0)) > tolerance + 1e-6:
@@ -2107,6 +2343,8 @@ def load_fast_family_report(fingerprint: str, directory: Optional[str] = None,
             payload = json.load(handle)
         if not isinstance(payload, dict):
             return None
+        if payload.get("privacy_version") != 1:
+            return None
         if payload.get("fingerprint") != fingerprint:
             return None
         if scope is not None and payload.get("scope") != scope:
@@ -2126,6 +2364,7 @@ def load_fast_family_report(fingerprint: str, directory: Optional[str] = None,
             if device is not None and doc.get("device") != device:
                 return None
             doc["member_label"] = member_label if member_label else None
+            _drop_unreset_quota_windows(doc)
             return doc
     except (OSError, ValueError):
         pass
@@ -2145,6 +2384,7 @@ def save_fast_family_report(fingerprint: str, doc: dict, directory: Optional[str
         os.makedirs(cdir, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".family-report-last-", dir=cdir)
         payload = {
+            "privacy_version": 1,
             "fingerprint": fingerprint,
             "scanned_at": current,
             "doc": doc,

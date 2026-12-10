@@ -142,6 +142,7 @@ _STRINGS: Dict[str, Dict[str, str]] = {
         "meter.usage": "usage {amount}",
         "meter.per_month": "{price}/mo",
         "meter.window_ended": "window ended",
+        "overview.quota.ended": "Window ended",
         "meter.reset.in_m": "resets in {minutes}m",
         "meter.reset.at": "resets {time}",
         "meter.reset.in_hm": "resets in {hours}h {minutes}m",
@@ -169,6 +170,7 @@ _STRINGS: Dict[str, Dict[str, str]] = {
         "accounts.error.unsaved_login": "Current login is not saved yet; run agy once and refresh Kanjo",
         "accounts.error.generic": "Switch failed",
         "refresh.error": "Refresh failed: {error}",
+        "loading.retry_hint": "Press r to retry",
 
         # project detail pane
         "detail.title": "Project: {name}",
@@ -307,6 +309,7 @@ _STRINGS: Dict[str, Dict[str, str]] = {
         "meter.usage": "用量 {amount}",
         "meter.per_month": "{price}/月",
         "meter.window_ended": "窗口已结束",
+        "overview.quota.ended": "窗口已结束",
         "meter.reset.in_m": "{minutes} 分钟后重置",
         "meter.reset.at": "今天 {time} 重置",
         "meter.reset.in_hm": "{hours} 小时 {minutes} 分后重置",
@@ -334,6 +337,7 @@ _STRINGS: Dict[str, Dict[str, str]] = {
         "accounts.error.unsaved_login": "当前登录尚未保存；请运行一次 agy 并刷新 Kanjo",
         "accounts.error.generic": "切换失败",
         "refresh.error": "刷新失败: {error}",
+        "loading.retry_hint": "按 r 重试",
 
         # project detail pane
         "detail.title": "项目：{name}",
@@ -398,7 +402,12 @@ def app_language() -> Optional[str]:
     """
     if sys.platform != "darwin":
         return None
-    domain = os.environ.get(APP_DEFAULTS_SUITE_ENV, "").strip() or APP_DEFAULTS_DOMAIN
+    suite = os.environ.get(APP_DEFAULTS_SUITE_ENV, "").strip()
+    # Tests set KANJO_DATA_DIR and must not read the real app domain.
+    # An explicit suite (preview / tests) is still read.
+    if os.environ.get("KANJO_DATA_DIR") and not suite:
+        return None
+    domain = suite or APP_DEFAULTS_DOMAIN
     try:
         res = subprocess.run(
             ["defaults", "read", domain, APP_LANGUAGE_KEY],

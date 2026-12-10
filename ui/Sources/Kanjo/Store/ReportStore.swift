@@ -4,17 +4,28 @@ import KanjoCore
 import AppKit
 
 @MainActor
+final class MenuBarState: ObservableObject {
+    @Published var report: UsageReport?
+    @Published var panelData: PanelData?
+    @Published var error: String?
+}
+
+@MainActor
 final class ReportStore: ObservableObject {
     static let shared = ReportStore()
+    let menuBarState = MenuBarState()
 
     @Published private(set) var needsCommandLineTools = false
-    @Published private(set) var report: UsageReport?
-    @Published private(set) var panelData: PanelData?
+    @Published private(set) var report: UsageReport? { didSet { menuBarState.report = report } }
+    @Published private(set) var panelData: PanelData? { didSet { menuBarState.panelData = panelData } }
     private var panelGeneration: Int = 0
+    private var reportRevision = 0
+    private var panelCache: [String: PanelData] = [:]
+    private var panelLanguage: String?
     @Published private(set) var isStaleReport = false
     @Published private(set) var staleReportGeneratedAt: String?
     @Published private(set) var knownPlans: [String: [KnownPlan]]?
-    @Published private(set) var error: String?
+    @Published private(set) var error: String? { didSet { if menuBarState.error != error { menuBarState.error = error } } }
     @Published private(set) var isLoading = false
     @Published private(set) var loadingStartedAt: Date?
     @Published private(set) var lastRefresh: Date?
@@ -31,16 +42,21 @@ final class ReportStore: ObservableObject {
     private var busyCheckTimer: Timer?
     private let loader: ReportLoader
     private var logWatcher: LogWatcher?
+    private var watcherPaths = WatcherPathsState()
     private var scheduledTask: Task<Void, Never>?
     private let defaults: UserDefaults
+    private let backgroundWork: ReportBackgroundWork
     private var defaultsObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var processObservers: [NSObjectProtocol] = []
     private var pendingReport: (report: UsageReport, isStale: Bool, staleAt: String?)?
     private var writeQueue = WriteQueue()
     private var writeQueueTask: Task<Void, Never>?
     private var writingAccountEmail: String?
 
-    init(defaults: UserDefaults = AppDefaults.store) {
+    init(defaults: UserDefaults = AppDefaults.store, isSnapshot: Bool = AppDefaults.isRenderingMode()) {
         self.defaults = defaults
+        self.backgroundWork = ReportBackgroundWork(isSnapshot: isSnapshot)
         let override = DefaultPaths.dataOverride()
         self.dataOverride = override
 
@@ -63,16 +79,18 @@ final class ReportStore: ObservableObject {
         let backgroundSeconds = defaults.integer(forKey: SettingsKeys.backgroundRefreshSeconds)
         let backgroundInterval = TimeInterval(BackgroundRefreshInterval.resolve(backgroundSeconds).rawValue)
         
+        // 只有切换时才有通知：启动时已开着的 Low Power Mode 要在这里先带进调度器。
         let scheduler = RefreshScheduler(
             fallbackMinutes: storedMinutes,
-            backgroundInterval: backgroundInterval
+            backgroundInterval: backgroundInterval,
+            isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
         )
 
         let initialKind = SourceKind(rawValue: defaults.string(forKey: SettingsKeys.sourceKind) ?? "") ?? .file
         let shouldLoadCache = ReportLoader.shouldUseLastExportCache(
             sourceKind: initialKind,
             dataOverride: override,
-            isSnapshotMode: AppDefaults.isSnapshotMode()
+            isSnapshotMode: isSnapshot
         )
         let cacheLoader = Self.makeCacheLoader(shouldLoad: shouldLoadCache)
         self.loader = ReportLoader(
@@ -85,35 +103,43 @@ final class ReportStore: ObservableObject {
         loader.onStateChange = { [weak self] state in
             self?.apply(state)
         }
-        loader.onLiveReport = { r in
-            CloudSyncStore.shared.reportDidRefresh(r)
-            PublishStore.shared.reportDidRefresh(r)
-            FamilyReportStore.shared.reportDidRefresh(r)
+        loader.onLiveReport = { [weak self, backgroundWork] r in
+            backgroundWork.perform {
+                CloudSyncStore.shared.reportDidRefresh(r)
+                PublishStore.shared.reportDidRefresh(r)
+                FamilyReportStore.shared.reportDidRefresh(r)
+            }
+            // 启动时 `paths` 失败，或之后才出现的 agent 目录：成功刷新后补取监听目录。
+            self?.setupWatcher(force: false)
         }
         loader.onCLIFailure = { [weak self] in
-            await self?.checkPython()
+            guard let self, self.backgroundWork.isEnabled else { return }
+            await self.checkPython()
         }
         loader.onFollowUpAction = { [weak self] action in
             self?.handleSchedulerAction(action)
         }
 
-        setupNotifications()
-        
         defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: defaults, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.handleDefaultsChange() }
         }
 
-        Task { await checkPython() }
-        Task { await loadKnownPlans() }
+        backgroundWork.start(
+            checkPython: { Task { await checkPython() } },
+            loadKnownPlans: { Task { await loadKnownPlans() } },
+            restartTimer: { restartTimer() },
+            setupWatcher: { setupWatcher() },
+            setupNotifications: { setupNotifications() }
+        )
         loader.startInitialLoad()
-        restartTimer()
-        setupWatcher()
     }
 
     deinit {
         timer?.invalidate()
         busyCheckTimer?.invalidate()
         logWatcher?.stop()
+        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        processObservers.forEach { NotificationCenter.default.removeObserver($0) }
         if let observer = defaultsObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -121,6 +147,13 @@ final class ReportStore: ObservableObject {
 
     private func handleDefaultsChange() {
         let newRange = defaults.string(forKey: SettingsKeys.timeRange) ?? TimeRange.all.rawValue
+        let language = defaults.string(forKey: SettingsKeys.appLanguage)
+        if language != panelLanguage {
+            panelLanguage = language
+            panelCache.removeAll()
+            prepare(rangeRaw: newRange)
+            return
+        }
         if let currentRange = panelData?.rangeSpec.range.rawValue, currentRange == newRange {
             return
         }
@@ -134,7 +167,9 @@ final class ReportStore: ObservableObject {
         lastRefresh = state.lastRefresh
         sourceDescription = state.sourceDescription
         
-        if state.report?.generatedAt != report?.generatedAt || (state.report == nil) != (report == nil) {
+        if state.reportRevision != reportRevision {
+            reportRevision = state.reportRevision
+            panelCache.removeAll()
             let gen = panelGeneration + 1
             panelGeneration = gen
             
@@ -143,7 +178,7 @@ final class ReportStore: ObservableObject {
                 let range = defaults.string(forKey: SettingsKeys.timeRange) ?? TimeRange.all.rawValue
                 Task.detached(priority: .userInitiated) {
                     let now = Date()
-                    let data = PanelData.compute(report: newReport, rangeRaw: range, now: now)
+                    let data = PanelData.compute(report: newReport, rangeRaw: range, now: now, isSnapshot: AppDefaults.isSnapshotMode())
                     await MainActor.run {
                         guard self.panelGeneration == gen else { return }
                         self.report = newReport
@@ -151,6 +186,7 @@ final class ReportStore: ObservableObject {
                         self.isStaleReport = state.isStaleReport
                         self.staleReportGeneratedAt = state.staleReportGeneratedAt
                         self.panelData = data
+                        self.panelCache[range] = data
                         self.pendingReport = nil
                     }
                 }
@@ -164,6 +200,13 @@ final class ReportStore: ObservableObject {
         }
     }
 
+    func prepareIfNeeded(rangeRaw: String) {
+        guard pendingReport == nil, let report = report else { return }
+        let spec = RangeEngine.resolve(raw: rangeRaw, report: report, now: Date()).spec
+        guard panelData?.matches(report: report, spec: spec) != true else { return }
+        prepare(rangeRaw: rangeRaw)
+    }
+
     func prepare(rangeRaw: String) {
         let reportToCompute = pendingReport?.report ?? report
         guard let report = reportToCompute else { return }
@@ -171,15 +214,26 @@ final class ReportStore: ObservableObject {
         let gen = panelGeneration + 1
         panelGeneration = gen
         
+        let now = Date()
+        let spec = RangeEngine.resolve(raw: rangeRaw, report: report, now: now).spec
+        if pendingReport == nil, let cached = panelCache[rangeRaw],
+           cached.matches(report: report, spec: spec),
+           now.timeIntervalSince(cached.now) >= 0, now.timeIntervalSince(cached.now) < 60,
+           Calendar.current.isDate(cached.now, inSameDayAs: now) {
+            panelData = cached
+            return
+        }
+
         let stale = pendingReport?.isStale
         let staleAt = pendingReport?.staleAt
         
         Task.detached(priority: .userInitiated) {
             let now = Date()
-            let data = PanelData.compute(report: report, rangeRaw: rangeRaw, now: now)
+            let data = PanelData.compute(report: report, rangeRaw: rangeRaw, now: now, isSnapshot: AppDefaults.isSnapshotMode())
             await MainActor.run {
                 guard self.panelGeneration == gen else { return }
                 self.panelData = data
+                self.panelCache[rangeRaw] = data
                 if let stale = stale {
                     self.report = report
                     self.isStaleReport = stale
@@ -192,26 +246,26 @@ final class ReportStore: ObservableObject {
 
     private func setupNotifications() {
         let wsCenter = NSWorkspace.shared.notificationCenter
-        wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
+        workspaceObservers.append(wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.onWillSleep()
             }
-        }
-        wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
+        })
+        workspaceObservers.append(wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.onDidWake()
             }
-        }
-        NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: nil) { [weak self] _ in
+        })
+        processObservers.append(NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: nil) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.onPowerStateDidChange()
             }
-        }
-        NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil) { [weak self] _ in
+        })
+        processObservers.append(NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.checkBusy()
             }
-        }
+        })
     }
 
     private func onWillSleep() {
@@ -227,6 +281,12 @@ final class ReportStore: ObservableObject {
 
     private func onPowerStateDidChange() {
         let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        if isLowPower {
+            // Same as sleep: the armed timer must not fire while Low Power is on.
+            // The scheduler parks it in pendingWakeRefresh and resumes when power returns.
+            scheduledTask?.cancel()
+            scheduledTask = nil
+        }
         let action = loader.scheduler.onLowPowerModeChanged(enabled: isLowPower)
         handleSchedulerAction(action)
         checkBusy()
@@ -254,6 +314,7 @@ final class ReportStore: ObservableObject {
                         self?.checkBusy()
                     }
                 }
+                busyCheckTimer?.tolerance = 10
             }
         } else {
             busyCheckTimer?.invalidate()
@@ -262,6 +323,11 @@ final class ReportStore: ObservableObject {
     }
 
     func setupWatcher() {
+        setupWatcher(force: true)
+    }
+
+    private func setupWatcher(force: Bool) {
+        guard backgroundWork.isEnabled else { return }
         guard dataOverride == nil else {
             logWatcher?.stop()
             logWatcher = nil
@@ -273,6 +339,7 @@ final class ReportStore: ObservableObject {
             logWatcher = nil
             return
         }
+        guard watcherPaths.begin(force: force) else { return }
         let cli = CLILaunch.command(defaults: defaults)
         let cwd = CLILaunch.workingDirectory(defaults: defaults)
         let cliSource = CLIDataSource(command: cli, workingDirectory: cwd)
@@ -282,17 +349,23 @@ final class ReportStore: ObservableObject {
                 let paths = Array(Set(pathsMap.values.flatMap { $0 }))
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    self?.startLogWatcher(paths: paths)
+                    guard let self else { return }
+                    if self.watcherPaths.finish(paths: paths) || force {
+                        self.startLogWatcher(paths: paths)
+                    }
                 }
             } catch {
-                // CLI paths unavailable; safety fallback timer will handle refreshes
+                // CLI paths unavailable; retried after the next successful refresh (fallback timer covers until then)
+                await MainActor.run {
+                    _ = self?.watcherPaths.finish(paths: nil)
+                }
             }
         }
     }
 
     private func startLogWatcher(paths: [String]) {
         logWatcher?.stop()
-        logWatcher = LogWatcher(paths: paths) { [weak self] in
+        logWatcher = LogWatcher(paths: paths, interval: loader.scheduler.backgroundInterval) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.handleFileEvent()
             }
@@ -305,19 +378,13 @@ final class ReportStore: ObservableObject {
     }
 
     private func handleSchedulerAction(_ action: RefreshScheduler.Action) {
+        guard backgroundWork.isEnabled else { return }
         switch action {
         case .none:
             break
         case .refreshNow:
-            // Check busy before refresh
             checkBusy()
-            if loader.scheduler.isSystemBusy {
-                loader.scheduler.deferForBusy()
-                return
-            }
-            scheduledTask?.cancel()
-            scheduledTask = nil
-            refresh(quiet: true, qualityOfService: .background)
+            startBackgroundRefreshIfIdle()
         case .scheduleRefresh(let delay):
             scheduledTask?.cancel()
             scheduledTask = Task { [weak self] in
@@ -325,19 +392,34 @@ final class ReportStore: ObservableObject {
                     try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 } catch { return }
                 guard let self = self, !Task.isCancelled else { return }
-                
-                // Before refresh, check busy
                 self.checkBusy()
-                if self.loader.scheduler.isSystemBusy {
-                    self.loader.scheduler.deferForBusy()
-                    return
-                }
-                self.refresh(quiet: true, qualityOfService: .background)
+                self.startBackgroundRefreshIfIdle()
             }
         }
     }
 
+    /// One quiet refresh, unless sleep, Low Power, or busy should hold it,
+    /// or a nested busy check already started one.
+    private func startBackgroundRefreshIfIdle() {
+        if loader.scheduler.isSystemBusy || loader.scheduler.isLowPowerMode || loader.scheduler.isAsleep {
+            scheduledTask?.cancel()
+            scheduledTask = nil
+            loader.scheduler.deferForBusy()
+            return
+        }
+        if loader.scheduler.isRefreshing {
+            return
+        }
+        scheduledTask?.cancel()
+        scheduledTask = nil
+        refresh(quiet: true, qualityOfService: .background)
+    }
+
     func onPanelOpened() {
+        if pendingReport == nil {
+            prepare(rangeRaw: defaults.string(forKey: SettingsKeys.timeRange) ?? TimeRange.all.rawValue)
+        }
+        guard backgroundWork.isEnabled else { return }
         let shouldRefresh = loader.scheduler.shouldRefreshOnOpen(isStaleReport: isStaleReport)
         let action = loader.scheduler.onPanelVisibilityChanged(visible: true)
         if shouldRefresh {
@@ -350,6 +432,7 @@ final class ReportStore: ObservableObject {
     }
 
     func onPanelClosed() {
+        guard backgroundWork.isEnabled else { return }
         let action = loader.scheduler.onPanelVisibilityChanged(visible: false)
         handleSchedulerAction(action)
     }
@@ -487,10 +570,11 @@ final class ReportStore: ObservableObject {
     /// `plan` 为 nil / "" / "none" 时写入显式的 "none"，免得 unset 后又回落到 attribution.toml 里的套餐。
     func setAntigravityAccountPlan(email: String, plan: String?) {
         guard canEditSubscriptions else { return }
+        let normEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let key = AntigravityAggregation.normalizedPlanKey(plan)
-        pendingAntigravityAccountPlans[email] = key
+        pendingAntigravityAccountPlans[normEmail] = key
         accountPlanError = nil
-        writeQueue.enqueue(WriteQueue.Write(email: email, plan: key.isEmpty ? "none" : key))
+        writeQueue.enqueue(WriteQueue.Write(email: normEmail, plan: key.isEmpty ? "none" : key))
         startWriteQueueIfNeeded()
     }
 
@@ -550,6 +634,7 @@ final class ReportStore: ObservableObject {
     }
 
     func restartTimer() {
+        guard backgroundWork.isEnabled else { return }
         timer?.invalidate()
         timer = nil
         var minutes = defaults.integer(forKey: SettingsKeys.refreshMinutes)
@@ -566,10 +651,12 @@ final class ReportStore: ObservableObject {
                 self.handleSchedulerAction(action)
             }
         }
+        timer?.tolerance = TimeInterval(minutes * 60) * 0.1
     }
 
     /// 设置改动后调用：重建数据源、重排定时器。
     func applySettings() {
+        guard backgroundWork.isEnabled else { return }
         restartTimer()
         setupWatcher()
         DiskStore.shared.applySettings()
@@ -579,8 +666,8 @@ final class ReportStore: ObservableObject {
 
     func applyBackgroundInterval(_ seconds: Int) {
         let interval = TimeInterval(BackgroundRefreshInterval.resolve(seconds).rawValue)
-        loader.scheduler.backgroundInterval = interval
         let action = loader.scheduler.onBackgroundIntervalChanged(interval)
+        logWatcher?.setCoalescingInterval(interval)
         handleSchedulerAction(action)
     }
 }

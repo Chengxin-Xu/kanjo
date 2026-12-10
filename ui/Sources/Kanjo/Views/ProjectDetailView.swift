@@ -132,7 +132,7 @@ struct ProjectDetailView: View {
     }
 
     // 范围下：金额、tokens（只有 total）、By agent、By day、热力条、Sessions 按范围；
-    // By model / By branch 没有按天数据，不过滤，标题旁标「All time」。
+    // By model 按范围内会话分摊；By branch 没有按天数据，不过滤，标题旁标「All time」。
     var body: some View {
         let ctx = RangeContext(report: report, raw: rangeRaw)
         let f = ctx.filter(project)
@@ -141,7 +141,7 @@ struct ProjectDetailView: View {
             header(ctx, shown)
             tokensSection(shown, isAll: ctx.isAll)
             agentsSection(shown)
-            modelsSection(isAll: ctx.isAll)
+            modelsSection(ModelAggregation.aggregate(project: f, spec: ctx.spec))
             PanelSection(L10n.tr("project.section.by_day"), inset: true) {
                 DayChart(
                     days: shown.byDay,
@@ -196,7 +196,7 @@ struct ProjectDetailView: View {
                 Spacer(minLength: 0)
                 VStack(alignment: .trailing, spacing: 3) {
                     Text(L10n.tr("project.last_8_weeks")).font(.system(size: 9.5)).foregroundStyle(.secondary)
-                    HeatStripView(weeks: shown.heatWeeks(endingOn: report.heatEndDate),
+                    HeatStripView(weeks: shown.heatWeeks(endingOn: report.heatEndDate, calendar: report.heatCalendar),
                                   agentLabels: report.agentLabels, currency: cur,
                                   cell: CGSize(width: 12, height: 20), radius: 3)
                 }
@@ -210,6 +210,11 @@ struct ProjectDetailView: View {
             )
             Text(subtitleText)
                 .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+            if shown.credits > 0 {
+                Text(L10n.tr("overview.credits_count", Fmt.credits(shown.credits)))
+                    .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+                    .hoverTip(L10n.tr("common.credits_help"))
+            }
             if let caption = ctx.caption {
                 RangeCaption(text: caption, help: ctx.captionHelp).padding(.top, 1)
             }
@@ -357,21 +362,27 @@ struct ProjectDetailView: View {
             (t.cacheRead, AgentPalette.tokenCacheRead, L10n.tr("project.token.cache_read"), "cache_read"),
             (t.cacheWrite, AgentPalette.tokenCacheWrite, L10n.tr("project.token.cache_write"), "cache_write")
         ]
-        let total = max(parts.reduce(0) { $0 + $1.tokens }, 1)
+        let tokenTotal = parts.reduce(0) { $0 + $1.tokens }
+        let denom = max(tokenTotal, 1)
         let barHelp = parts.filter { $0.tokens > 0 }.map { tok in
-            "● \(tok.label)  \(Fmt.tokens(tok.tokens)) (\(Fmt.percent(Double(tok.tokens) / Double(total))))"
+            "● \(tok.label)  \(Fmt.tokens(tok.tokens)) (\(Fmt.percent(Double(tok.tokens) / Double(denom))))"
         }.joined(separator: "\n")
         return GeometryReader { geo in
             let visible = parts.filter { $0.tokens > 0 }
-            let avail = max(geo.size.width - CGFloat(max(visible.count - 1, 0)), 0)
+            let widths = LayoutMath.segmentWidths(
+                available: geo.size.width,
+                weights: visible.map { Double($0.tokens) },
+                gap: 1,
+                minWidth: 2
+            )
             HStack(spacing: 1) {
-                ForEach(Array(visible.enumerated()), id: \.offset) { _, p in
+                ForEach(Array(visible.enumerated()), id: \.offset) { i, p in
                     Rectangle().fill(p.color)
-                        .frame(width: max(avail * CGFloat(p.tokens) / CGFloat(total), 2))
+                        .frame(width: widths[i])
                         .hoverCard {
                             TokensBreakdownHoverCard(tokens: t, highlightedType: p.id)
                         }
-                        .accessibilityLabel("● \(p.label)  \(Fmt.tokens(p.tokens)) (\(Fmt.percent(Double(p.tokens) / Double(total))))")
+                        .accessibilityLabel("● \(p.label)  \(Fmt.tokens(p.tokens)) (\(Fmt.percent(Double(p.tokens) / Double(denom))))")
                 }
             }
             .clipShape(Capsule())
@@ -393,11 +404,14 @@ struct ProjectDetailView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 ForEach(shown.byAgent) { a in
+                    // credits 不放进这一行：行宽有限，会把 agent 名挤成省略号。放进悬停提示和卡片。
+                    let agentDetail = L10n.tr("project.agent_detail", a.sessions, Fmt.tokens(a.tokens.total), Fmt.percent(shown.cost > 0 ? a.cost / shown.cost : 0))
+                    let creditsNote = a.credits > 0 ? " · " + L10n.tr("overview.credits_count", Fmt.credits(a.credits)) : ""
                     HBarRow(label: a.label, color: AgentPalette.color(for: a.agent),
                             fraction: maxCost > 0 ? a.cost / maxCost : 0,
                             value: Fmt.money(a.cost, currency: cur),
-                            detail: L10n.tr("project.agent_detail", a.sessions, Fmt.tokens(a.tokens.total), Fmt.percent(shown.cost > 0 ? a.cost / shown.cost : 0)),
-                            help: TooltipBuilder.agentLine(label: a.label, cost: a.cost, tokens: a.tokens.total, currency: cur),
+                            detail: agentDetail,
+                            help: TooltipBuilder.agentLine(label: a.label, cost: a.cost, tokens: a.tokens.total, currency: cur) + creditsNote,
                             card: {
                                 AnyView(
                                     AgentRowsHoverCard(
@@ -407,7 +421,7 @@ struct ProjectDetailView: View {
                                         tokens: a.tokens.total,
                                         currency: cur,
                                         rows: [HoverCardRowItem(id: a.agent, label: a.label, cost: a.cost, tokens: a.tokens.total, fraction: 1.0)],
-                                        subtitle: a.sessions == 1 ? L10n.tr("overview.count.session.singular", a.sessions) : L10n.tr("overview.count.session.plural", a.sessions)
+                                        subtitle: (a.sessions == 1 ? L10n.tr("overview.count.session.singular", a.sessions) : L10n.tr("overview.count.session.plural", a.sessions)) + creditsNote
                                     )
                                 )
                             })
@@ -453,15 +467,14 @@ struct ProjectDetailView: View {
         share == 0 ? "0%" : Fmt.percent(share)
     }
 
-    private func modelsSection(isAll: Bool) -> some View {
-        let all = project.byModel
+    private func modelsSection(_ all: [ModelCost]) -> some View {
         let shown = showAllModels ? all : Array(all.prefix(collapsedLimit))
+        let hasCredits = all.contains { $0.credits > 0 }
         return PanelSection(L10n.tr("project.section.by_model"), inset: true) {
-            if !isAll { AllTimeBadge(what: L10n.tr("project.noun.models")) }
-        } content: {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                 GridRow {
                     Text(L10n.tr("project.model")).frame(maxWidth: .infinity, alignment: .leading); Text(L10n.tr("project.section.tokens")).gridColumnAlignment(.trailing); Text(L10n.tr("project.cost")).gridColumnAlignment(.trailing)
+                    if hasCredits { Text(L10n.tr("project.credits")).gridColumnAlignment(.trailing) }
                 }
                 .font(.system(size: 10)).foregroundStyle(.tertiary)
                 ForEach(Array(shown.enumerated()), id: \.element.id) { j, m in
@@ -481,6 +494,14 @@ struct ProjectDetailView: View {
                         .accessibilityHint(TooltipBuilder.modelTooltip(model: m.model, agent: m.agent, cost: m.cost, tokens: m.tokens.total, currency: cur))
                         Text(Fmt.tokens(m.tokens.total)).font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
                         Text(Fmt.money(m.cost, currency: cur)).font(.system(size: 11, weight: .medium)).monospacedDigit()
+                        if hasCredits {
+                            // 不按 credits 计费的模型显示「—」，不写 0。
+                            Text(m.credits > 0 ? Fmt.credits(m.credits) : "—")
+                                .font(.system(size: 11))
+                                .foregroundStyle(m.credits > 0 ? .secondary : .tertiary)
+                                .monospacedDigit()
+                                .hoverTip(L10n.tr("common.credits_help"))
+                        }
                     }
                 }
             }
@@ -605,6 +626,11 @@ struct BucketDetailView: View {
                     }
                 }
                 .hoverTip(report.costNoteDisplayText)
+                if b.credits > 0 {
+                    Text(L10n.tr("overview.credits_count", Fmt.credits(b.credits)))
+                        .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+                        .hoverTip(L10n.tr("common.credits_help"))
+                }
                 let usageStr = b.firstActive == nil ? L10n.tr("project.no_usage") : ShortDate.range(b.firstActive, b.lastActive)
                 let subtitleText = ProjectSubtitleText.make(
                     range: ctx.range,

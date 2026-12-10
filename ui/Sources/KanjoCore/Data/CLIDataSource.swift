@@ -1,6 +1,7 @@
 #if os(macOS)
 
 import Foundation
+import Darwin
 
 /// 执行外部命令（默认 `python3 -m kanjo export`），把 stdout 当契约 JSON 解码。
 /// 命令经 `/bin/zsh -l -c` 执行，以便拿到用户 shell 的 PATH（从 Finder 启动的应用 PATH 很短）。
@@ -25,9 +26,17 @@ public struct CLIDataSource: UsageDataSource {
         let command = self.command
         let cwd = self.workingDirectory
         let timeout = self.timeout
-        let (status, out, err, timedOut) = try await Task.detached(priority: .utility) {
-            try Self.run(command: command, cwd: cwd, timeout: timeout, qualityOfService: qualityOfService)
-        }.value
+        // 被更新的刷新取代（任务取消）时终止子进程，不让它白跑到结束。
+        let canceller = ProcessCanceller()
+        let (status, out, err, timedOut) = try await withTaskCancellationHandler {
+            try await Task.detached(priority: .utility) {
+                try Self.run(command: command, cwd: cwd, timeout: timeout, qualityOfService: qualityOfService,
+                             canceller: canceller)
+            }.value
+        } onCancel: {
+            canceller.cancel()
+        }
+        try Task.checkCancellation()
         if timedOut { throw DataSourceError.commandTimedOut(command: command, seconds: Int(timeout)) }
         guard status == 0 else {
             throw DataSourceError.commandFailed(command: command, status: status,
@@ -87,7 +96,9 @@ public struct CLIDataSource: UsageDataSource {
         cwd: URL?,
         timeout: TimeInterval,
         qualityOfService: QualityOfService = .background,
-        extraEnvironment: [String: String] = [:]
+        extraEnvironment: [String: String] = [:],
+        stdin: Data? = nil,
+        canceller: ProcessCanceller? = nil
     ) throws -> (Int32, Data, Data, Bool) {
         let p = Process()
         p.qualityOfService = qualityOfService
@@ -110,7 +121,11 @@ public struct CLIDataSource: UsageDataSource {
         let outPipe = Pipe(), errPipe = Pipe()
         p.standardOutput = outPipe
         p.standardError = errPipe
-        p.standardInput = FileHandle.nullDevice
+        let inputPipe = stdin == nil ? nil : Pipe()
+        if let inputPipe {
+            _ = fcntl(inputPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        }
+        p.standardInput = inputPipe ?? FileHandle.nullDevice
 
         // 两路管道并发读，避免输出过大时子进程写满管道而死锁。
         let group = DispatchGroup()
@@ -127,6 +142,16 @@ public struct CLIDataSource: UsageDataSource {
             try? errPipe.fileHandleForWriting.close()
             throw DataSourceError.launchFailed(error.localizedDescription)
         }
+        canceller?.attach(p)
+
+        if let inputPipe, let stdin {
+            group.enter()
+            DispatchQueue.global().async {
+                try? inputPipe.fileHandleForWriting.write(contentsOf: stdin)
+                try? inputPipe.fileHandleForWriting.close()
+                group.leave()
+            }
+        }
 
         var timedOut = false
         if group.wait(timeout: .now() + timeout) == .timedOut {
@@ -136,6 +161,55 @@ public struct CLIDataSource: UsageDataSource {
         }
         p.waitUntilExit()
         return (p.terminationStatus, outData, errData, timedOut)
+    }
+}
+
+/// 运行中命令的取消句柄：取消时向 zsh 及其所有子孙进程发 SIGTERM（`zsh -c` 不一定 exec 到 python）。
+public final class ProcessCanceller: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var cancelled = false
+
+    public init() {}
+
+    public var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+
+    /// 进程启动后登记；若此前已取消，立即终止。
+    func attach(_ p: Process) {
+        lock.lock()
+        process = p
+        let terminateNow = cancelled
+        lock.unlock()
+        if terminateNow { Self.terminateTree(p) }
+    }
+
+    public func cancel() {
+        lock.lock()
+        cancelled = true
+        let p = process
+        lock.unlock()
+        if let p { Self.terminateTree(p) }
+    }
+
+    private static func terminateTree(_ p: Process) {
+        guard p.isRunning else { return }
+        let root = p.processIdentifier
+        var all: [pid_t] = []
+        var queue: [pid_t] = [root]
+        while let pid = queue.popLast() {
+            var buf = [pid_t](repeating: 0, count: 256)
+            let n = proc_listchildpids(pid, &buf, Int32(buf.count * MemoryLayout<pid_t>.size))
+            if n > 0 {
+                let children = buf.prefix(min(Int(n), buf.count)).filter { $0 > 0 }
+                all.append(contentsOf: children)
+                queue.append(contentsOf: children)
+            }
+        }
+        for pid in all.reversed() { kill(pid, SIGTERM) }
+        p.terminate()
     }
 }
 

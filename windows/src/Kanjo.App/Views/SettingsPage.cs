@@ -19,6 +19,9 @@ namespace Kanjo.App.Views;
 /// </summary>
 public sealed class SettingsPage : ScrollPage
 {
+    /// <summary>构造次数。家庭上报 / 发布进度只该刷新这一页，不该换掉整个面板。</summary>
+    public static int ConstructionCount;
+
     private readonly AppServices _services;
     private readonly string? _anchor;
     private readonly string? _editingAgent;
@@ -36,10 +39,12 @@ public sealed class SettingsPage : ScrollPage
     private string _tokenInput = "";
     private bool _familyAdvanced;
     private bool _showAllSubscriptions;
+    private bool _detached;
 
     public SettingsPage(AppServices services, string? anchor, string? editingAgent, bool snapshot, Action onBack)
         : base(snapshot)
     {
+        ConstructionCount++;
         _services = services;
         _anchor = anchor;
         _editingAgent = editingAgent;
@@ -56,6 +61,7 @@ public sealed class SettingsPage : ScrollPage
         {
             _services.Config.BeginLoadKnownPlans(() =>
             {
+                if (_detached) return;
                 foreach (var row in _subscriptionRows.Values.OfType<SubscriptionSettingsRow>()) row.PlansLoaded();
             });
         }
@@ -65,6 +71,7 @@ public sealed class SettingsPage : ScrollPage
         _services.UpdatesChanged += OnExternalChange;
         DetachedFromVisualTree += (_, _) =>
         {
+            _detached = true;
             _services.Family.Activity.Changed -= OnExternalChange;
             _services.Publish.Activity.Changed -= OnExternalChange;
             _services.UpdatesChanged -= OnExternalChange;
@@ -99,9 +106,13 @@ public sealed class SettingsPage : ScrollPage
 
     private void OnExternalChange()
     {
+        if (_detached) return;
         if (!Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
         {
-            Avalonia.Threading.Dispatcher.UIThread.Post(Rebuild);
+            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (!_detached) Rebuild();
+            });
             return;
         }
         Rebuild();
@@ -137,9 +148,11 @@ public sealed class SettingsPage : ScrollPage
 
         if (_services.DataOverride is { } overridePath)
         {
+            // 截图模式只露文件名：完整路径会随生成目录变化，还会把开发机的目录写进公开截图。
+            var shownPath = _snapshot ? Path.GetFileName(overridePath) : overridePath;
             // WinUI 的 InfoBar：只有一条说明，不再重复页面标题当标题。
             var bar = new InfoBar(
-                L10n.TrL(null, "settings.data_override", overridePath),
+                L10n.TrL(null, "settings.data_override", shownPath),
                 InfoBar.Level.Warning)
             {
                 Margin = new Thickness(Metrics.PagePadding - 2, 12, Metrics.PagePadding - 2, 0),
@@ -247,6 +260,7 @@ public sealed class SettingsPage : ScrollPage
         var picker = Picker.Make(options, (int)current, index =>
         {
             Set(SettingsKeys.AppLanguage, AppLanguages.All[index].RawValue());
+            L10n.ResetCache();
             Rebuild();
         });
         return Section(L10n.Tr("settings.section.language"),
@@ -1149,7 +1163,8 @@ public sealed class SettingsPage : ScrollPage
                             ?? AgentColors.DefaultLabels.GetValueOrDefault(agent, agent);
                 var row = new SubscriptionSettingsRow(_services, agent, label,
                     report.Subscriptions?.TryGetValue(agent, out var sub) == true ? sub : null,
-                    report.Currency, _editingAgent == agent);
+                    report.Currency, _editingAgent == agent,
+                    agent == "antigravity" ? report.AntigravityAccounts : null);
                 _subscriptionRows[agent] = row;
                 rows.Add(row);
             }

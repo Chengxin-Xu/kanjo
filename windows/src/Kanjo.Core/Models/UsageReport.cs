@@ -56,7 +56,7 @@ public sealed record QuotaWindow(
         J.NumberOrNull(e, "five_hour_used_percent", path),
         J.StringOrNull(e, "source", path) ?? "tokei",
         J.ArrayOrNull(e, "extra_windows", path) is { } x
-            ? new RoList<ExtraQuotaWindow>(J.List(x, J.Child(path, "extra_windows"), ExtraQuotaWindow.Decode))
+            ? new RoList<ExtraQuotaWindow>(J.LossyList(x, J.Child(path, "extra_windows"), ExtraQuotaWindow.Decode))
             : null);
 }
 
@@ -94,14 +94,14 @@ public sealed record Subscription(
         J.Optional(e, "account") is { } a ? SubscriptionAccount.Decode(a, J.Child(path, "account")) : null);
 }
 
-public sealed record AgentCost(string Agent, string Label, double Cost, Tokens Tokens, int Sessions)
+public sealed record AgentCost(string Agent, string Label, double Cost, Tokens Tokens, long Sessions)
 {
     public static AgentCost Decode(JsonElement e, string path) => new(
         J.String(e, "agent", path),
         J.String(e, "label", path),
         J.Number(e, "cost", path),
         Tokens.Decode(J.RequiredObject(e, "tokens", path), J.Child(path, "tokens")),
-        J.Int(e, "sessions", path));
+        J.Long(e, "sessions", path));
 }
 
 public sealed record ModelCost(string Model, string Agent, double Cost, Tokens Tokens, bool Estimated)
@@ -114,6 +114,17 @@ public sealed record ModelCost(string Model, string Agent, double Cost, Tokens T
         J.Number(e, "cost", path),
         Tokens.Decode(J.RequiredObject(e, "tokens", path), J.Child(path, "tokens")),
         J.BoolOrNull(e, "estimated", path) ?? false);
+}
+
+public sealed record ModelDayCost(string Day, ModelCost Usage)
+{
+    public static RoList<ModelDayCost>? DecodeOptional(JsonElement e, string path) =>
+        J.ArrayOrNull(e, "by_model_by_day", path) is { } rows
+            ? new RoList<ModelDayCost>(J.List(rows, J.Child(path, "by_model_by_day"), Decode))
+            : null;
+
+    private static ModelDayCost Decode(JsonElement e, string path) =>
+        new(J.String(e, "day", path), ModelCost.Decode(e, path));
 }
 
 /// <summary>某一天的用量。<see cref="ByAgent"/> / <see cref="ByAgentTokens"/> 是旧数据里没有的字段。</summary>
@@ -143,20 +154,20 @@ public sealed record DayCost(
         var result = new Dictionary<string, long>(StringComparer.Ordinal);
         foreach (var (key, value) in J.Properties(e, path))
         {
-            result[key] = (long)J.ToInt(value, J.Child(path, key));
+            result[key] = J.ToLong(value, J.Child(path, key));
         }
         return result;
     }
 }
 
-public sealed record BranchCost(string Branch, double Cost, int Sessions)
+public sealed record BranchCost(string Branch, double Cost, long Sessions)
 {
     public string Id => Branch;
 
     public static BranchCost Decode(JsonElement e, string path) => new(
         J.String(e, "branch", path),
         J.Number(e, "cost", path),
-        J.Int(e, "sessions", path));
+        J.Long(e, "sessions", path));
 }
 
 public sealed record Session(
@@ -172,7 +183,7 @@ public sealed record Session(
     Tokens Tokens,
     double Share,
     string Attribution,
-    int Subagents,
+    long Subagents,
     string? Title,
     RoList<DayCost>? ByDay)
 {
@@ -199,7 +210,7 @@ public sealed record Session(
             Tokens.Decode(J.RequiredObject(e, "tokens", path), J.Child(path, "tokens")),
             J.NumberOrNull(e, "share", path) ?? 1,
             J.StringOrNull(e, "attribution", path) ?? "none",
-            J.IntOrNull(e, "subagents", path) ?? 0,
+            J.LongOrNull(e, "subagents", path) ?? 0,
             J.StringOrNull(e, "title", path),
             J.ArrayOrNull(e, "by_day", path) is { } d
                 ? new RoList<DayCost>(J.List(d, J.Child(path, "by_day"), DayCost.Decode))
@@ -215,14 +226,15 @@ public sealed record Project(
     bool PathMissing,
     double Cost,
     Tokens Tokens,
-    int Sessions,
+    long Sessions,
     string? FirstActive,
     string? LastActive,
     RoList<AgentCost> ByAgent,
     RoList<ModelCost> ByModel,
     RoList<DayCost> ByDay,
     RoList<BranchCost> ByBranch,
-    RoList<Session> SessionsDetail)
+    RoList<Session> SessionsDetail,
+    RoList<ModelDayCost>? ByModelByDay = null)
 {
     public static Project Decode(JsonElement e, string path) => new(
         J.String(e, "id", path),
@@ -234,14 +246,26 @@ public sealed record Project(
         J.BoolOrNull(e, "path_missing", path) ?? false,
         J.Number(e, "cost", path),
         Tokens.Decode(J.RequiredObject(e, "tokens", path), J.Child(path, "tokens")),
-        J.Int(e, "sessions", path),
+        J.Long(e, "sessions", path),
         J.StringOrNull(e, "first_active", path),
         J.StringOrNull(e, "last_active", path),
         J.List(J.Array(e, "by_agent", path), J.Child(path, "by_agent"), AgentCost.Decode),
         J.List(J.Array(e, "by_model", path), J.Child(path, "by_model"), ModelCost.Decode),
-        J.List(J.Array(e, "by_day", path), J.Child(path, "by_day"), DayCost.Decode),
+        DecodeByDay(J.Array(e, "by_day", path), J.Child(path, "by_day")),
         J.List(J.ArrayOrNull(e, "by_branch", path), J.Child(path, "by_branch"), BranchCost.Decode),
-        J.List(J.ArrayOrNull(e, "sessions_detail", path), J.Child(path, "sessions_detail"), Session.Decode));
+        J.List(J.ArrayOrNull(e, "sessions_detail", path), J.Child(path, "sessions_detail"), Session.Decode),
+        ModelDayCost.DecodeOptional(e, path));
+
+    private static RoList<DayCost> DecodeByDay(JsonElement array, string path)
+    {
+        var n = array.GetArrayLength();
+        var list = new List<DayCost>(n);
+        for (var i = 0; i < n; i++)
+        {
+            list.Add(DayCost.Decode(array[i], J.Index(path, i)));
+        }
+        return new RoList<DayCost>(list);
+    }
 }
 
 public sealed record UsageReport(
@@ -256,7 +280,8 @@ public sealed record UsageReport(
     RoDict<Subscription>? Subscriptions,
     Aggregate Totals,
     RoList<Project> Projects,
-    Buckets Buckets)
+    Buckets Buckets,
+    AntigravityAccounts? AntigravityAccounts = null)
 {
     /// <summary>schema_version 高于本 UI 支持的版本：显示警告，继续渲染。</summary>
     public bool IsNewerSchema => SchemaVersion > Contract.SupportedSchemaVersion;
@@ -306,13 +331,17 @@ public sealed record UsageReport(
             DecodeSubscriptions(e, path),
             Aggregate.Decode(J.RequiredObject(e, "totals", path), J.Child(path, "totals")),
             J.List(J.Array(e, "projects", path), J.Child(path, "projects"), Project.Decode),
-            Buckets.Decode(J.RequiredObject(e, "buckets", path), J.Child(path, "buckets")));
+            Buckets.Decode(J.RequiredObject(e, "buckets", path), J.Child(path, "buckets")),
+            J.Optional(e, "antigravity_accounts") is { } agy
+                ? AntigravityAccounts.Decode(agy, J.Child(path, "antigravity_accounts"))
+                : null);
     }
 
     private static RoDict<QuotaWindow>? DecodeWindows(JsonElement e, string path)
     {
         if (J.Optional(e, "quota_windows") is not { } q) return null;
-        return new RoDict<QuotaWindow>(J.Dict(q, J.Child(path, "quota_windows"), QuotaWindow.Decode));
+        // 逐条宽松：某个 agent 的条目坏了（如 weekly_resets_at 为 null）只丢这一条，不拒整份报告。
+        return new RoDict<QuotaWindow>(J.LossyDict(q, J.Child(path, "quota_windows"), QuotaWindow.Decode));
     }
 
     private static RoDict<Subscription>? DecodeSubscriptions(JsonElement e, string path)

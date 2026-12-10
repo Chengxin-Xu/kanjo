@@ -174,7 +174,7 @@ public sealed class AppServicesBackgroundTests : KanjoTestCase
     }
 
     [Fact]
-    public void TestApplySettingsRearrangesTimer()
+    public async Task TestApplySettingsRearrangesTimer()
     {
         var timers = new FakeBackgroundScheduler();
         var services = NewServices(timers, new FakeLogWatcherFactory(), new FakePowerMonitor(),
@@ -182,14 +182,14 @@ public sealed class AppServicesBackgroundTests : KanjoTestCase
         services.Settings.Set(SettingsKeys.RefreshMinutes, 15);
 
         // 刷新放到后台线程：等它通知「加载完成」（用信号等待，不用真实时钟）。
-        using var done = new ManualResetEventSlim();
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         services.Changed += () =>
         {
-            if (!services.IsLoading && services.Report is not null) done.Set();
+            if (!services.IsLoading && services.Report is not null) done.TrySetResult(true);
         };
 
         services.ApplySettings();
-        Assert.True(done.Wait(TimeSpan.FromSeconds(10)));
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(TimeSpan.FromMinutes(15), timers.Periodic!.Interval);
     }
 
@@ -208,5 +208,43 @@ public sealed class AppServicesBackgroundTests : KanjoTestCase
         services.Publish.ReportDidRefresh(LoadFixture());
         Assert.Single(fake.Calls);
         Assert.Equal("publish-usage", fake.Calls[0].Kind);
+    }
+}
+
+public sealed class SupersededProcessTests : KanjoTestCase
+{
+    [Fact]
+    public async Task NewRefreshCancelsPreviousCliProcess()
+    {
+        var dir = TempDir();
+        Directory.CreateDirectory(Path.Combine(dir, "kanjo"));
+        var marker = Path.Combine(dir, "started");
+        var script = $"""
+            import os, pathlib, sys, time
+            marker = pathlib.Path({System.Text.Json.JsonSerializer.Serialize(marker)})
+            try:
+                with marker.open('x') as f: f.write(str(os.getpid()))
+                time.sleep(30)
+            except FileExistsError:
+                print(pathlib.Path({System.Text.Json.JsonSerializer.Serialize(FixturePath)}).read_text(encoding='utf-8'))
+            """;
+        File.WriteAllText(Path.Combine(dir, "kanjo", "__init__.py"), "");
+        File.WriteAllText(Path.Combine(dir, "kanjo", "__main__.py"), script);
+        var settings = AppSettings.InMemory();
+        settings.Set(SettingsKeys.CliWorkingDirectory, dir);
+        var services = new AppServices(settings, [], TempDir(), new FakeBackgroundScheduler(),
+            new FakeLogWatcherFactory(), new FakePowerMonitor());
+        var first = Task.Run(services.Refresh);
+        var pid = 0;
+        Assert.True(SpinWait.SpinUntil(() => File.Exists(marker) && int.TryParse(File.ReadAllText(marker), out pid), TimeSpan.FromSeconds(10)));
+        var second = Task.Run(services.Refresh);
+        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotNull(services.Report);
+        try
+        {
+            using var child = System.Diagnostics.Process.GetProcessById(pid);
+            Assert.True(child.HasExited);
+        }
+        catch (ArgumentException) { }
     }
 }

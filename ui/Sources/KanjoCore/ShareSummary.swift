@@ -50,8 +50,21 @@ public struct ShareSummary: Equatable {
         let resolved = RangeEngine.resolve(raw: rangeRaw, report: report, now: now)
         let filtered = RangeEngine.filtered(report, range: resolved.spec, fallbackAgentFor: { RangeEngine.fallbackAgent(for: $0) })
         
-        let agentSummary = AgentSummary.build(report: report, filtered: filtered, now: now)
+        var agentSummary = AgentSummary.build(report: report, filtered: filtered, now: now)
+        // 分享图里的「钱花在哪」不能出现隐藏项目：只在可见项目之间重算占比。
+        if !hiddenProjects.isEmpty {
+            for i in agentSummary.rows.indices {
+                let (top, others) = AgentSummary.buildProjectShares(
+                    agent: agentSummary.rows[i].agent, projects: filtered.projects, excluding: hiddenProjects)
+                agentSummary.rows[i].projectShares = top
+                agentSummary.rows[i].othersProjectShare = others
+            }
+        }
         
+        var sessionCounts: [String: Int] = [:]
+        for project in filtered.projects {
+            for session in project.sessionsDetail { sessionCounts[session.agent, default: 0] += 1 }
+        }
         let agentRows = agentSummary.rows.map { row in
             AgentRow(
                 agent: row.agent,
@@ -62,8 +75,8 @@ public struct ShareSummary: Equatable {
                 cost: row.cost,
                 subscription: row.subscription,
                 multiplier: row.multiplier,
-                sessionCount: filtered.projects.flatMap { $0.sessionsDetail }.filter { $0.agent == row.agent }.count,
-                projectShares: filtered.projects.compactMap { p -> AgentProjectShare? in
+                sessionCount: sessionCounts[row.agent, default: 0],
+                projectShares: filtered.projects.filter { !hiddenProjects.contains($0.id) }.compactMap { p -> AgentProjectShare? in
                     guard let agentCost = p.byAgent.first(where: { $0.agent == row.agent })?.cost, agentCost > 0 else { return nil }
                     return AgentProjectShare(name: p.project.name, cost: agentCost)
                 }
@@ -103,7 +116,7 @@ public struct ShareSummary: Equatable {
         
         let sortedProjects = projectCosts.values.sorted { $0.cost > $1.cost }.prefix(5)
         let topProjects = sortedProjects.map { p in
-            ProjectShare(name: p.name, cost: p.cost, share: p.cost / max(1, agentSummary.totalCost))
+            ProjectShare(name: p.name, cost: p.cost, share: agentSummary.totalCost > 0 ? p.cost / agentSummary.totalCost : 0)
         }
         
         let mosaicProjects = filtered.projects.filter { $0.cost > 0 && !hiddenProjects.contains($0.id) }.map { $0.projected }
@@ -114,7 +127,7 @@ public struct ShareSummary: Equatable {
             totals: totals,
             topProjects: Array(topProjects),
             mosaicProjects: mosaicProjects,
-            rangeLabel: RangeCaptionBuilder.caption(for: resolved.range, report: report)?.text ?? resolved.range.longLabel,
+            rangeLabel: RangeCaptionBuilder.caption(for: resolved.range, report: report, now: now)?.text ?? resolved.range.longLabel,
             currency: report.currency,
             updated: ReportDates.parseTimestamp(report.generatedAt) ?? now
         )

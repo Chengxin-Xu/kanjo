@@ -4,7 +4,7 @@ Sources, per agent, highest priority first:
 
 1. ``[quota_windows.<agent>]`` in the user config (``source: "manual"``),
    either ``weekly_reset = "tue 05:00"`` or ``weekly_resets_at = <ISO 8601>``.
-2. Kanjo's direct live quota fetcher (:mod:`kanjo.quota_fetch`), ``source: "tokei"``:
+2. Kanjo's direct live quota fetcher (:mod:`kanjo.quota_fetch`), ``source: "live"``:
    - Antigravity: local LanguageServerService on 127.0.0.1 (Gemini 5h/weekly +
      Claude/GPT group as ``extra_windows``).
    - Codex: ChatGPT usage API (5h and weekly).
@@ -19,9 +19,8 @@ Sources, per agent, highest priority first:
 A Tokei cache older than ``MAX_AGE_DAYS`` is ignored. Anything missing or malformed
 just leaves that agent out; this module never raises.
 
-Reset points that are already past are moved forward: the weekly reset by whole
-windows (the cadence is fixed), the 5-hour reset becomes null (the next 5-hour
-window only starts with the next use). The used percent of a window that already ended
+Past periodic reset points are advanced by whole windows; past 5-hour resets
+become null. The used percent of a window that already ended
 is null too: the cache only knows the old window. ``five_hour_window_hours`` stays set
 for an ended 5-hour window (null only when the agent has none), so the UI can say so.
 """
@@ -97,7 +96,19 @@ def next_occurrence(weekly_reset: str, now: float, tz_name: Optional[str] = None
 
 
 def tokei_dir() -> str:
-    return os.path.expanduser(os.environ.get("KANJO_TOKEI_DIR") or os.path.join("~", ".tokei"))
+    """Tokei quota cache directory.
+
+    ``KANJO_TOKEI_DIR`` always wins. When tests (or a relocated ledger) set
+    ``KANJO_DATA_DIR`` and leave ``KANJO_TOKEI_DIR`` unset, this stays inside
+    that directory instead of opening the real ``~/.tokei``.
+    """
+    explicit = os.environ.get("KANJO_TOKEI_DIR")
+    if explicit:
+        return os.path.expanduser(explicit)
+    data = os.environ.get("KANJO_DATA_DIR")
+    if data:
+        return os.path.join(os.path.expanduser(data), "no-tokei")
+    return os.path.expanduser(os.path.join("~", ".tokei"))
 
 
 def _num(value) -> Optional[float]:
@@ -233,7 +244,7 @@ def quota_windows(manual: Optional[Dict[str, dict]] = None, directory: Optional[
         from .quota_fetch import fetch_all_quotas
         fetched = fetch_all_quotas(now=now, no_network=no_network)
         for agent, entry in (fetched or {}).items():
-            if isinstance(entry, dict) and entry.get("weekly_resets_at"):
+            if isinstance(entry, dict) and entry:
                 contract_entry = {
                     "weekly_resets_at": entry.get("weekly_resets_at"),
                     "weekly_window_hours": entry.get("weekly_window_hours", DEFAULT_WEEKLY_HOURS),
@@ -245,19 +256,67 @@ def quota_windows(manual: Optional[Dict[str, dict]] = None, directory: Optional[
                 }
                 if "extra_windows" in entry and entry["extra_windows"]:
                     contract_entry["extra_windows"] = entry["extra_windows"]
+                from .quota_fetch import _timestamp
+                for prefix in ("weekly", "five_hour"):
+                    key = prefix + "_resets_at"
+                    ts = _timestamp(contract_entry[key])
+                    pct_key = prefix + "_used_percent"
+                    if ts is not None and ts <= now:
+                        contract_entry[pct_key] = None
+                        hours = contract_entry.get("weekly_window_hours")
+                        if prefix == "weekly" and isinstance(hours, (int, float)) and not isinstance(hours, bool) and math.isfinite(hours) and hours > 0:
+                            period = hours * 3600
+                            ts += period * (math.floor((now - ts) / period) + 1)
+                        else:
+                            ts = None
+                    contract_entry[key] = iso_utc(ts) if ts is not None else None
+                    contract_entry[pct_key] = _pct(contract_entry[pct_key]) if contract_entry[key] else None
+                if not contract_entry["weekly_resets_at"]:
+                    # CONTRACT.md §2: weekly_resets_at is a required ISO string. A provider that
+                    # reports no weekly reset (idle week, primary-only account) yields no entry;
+                    # a Tokei entry for the same agent, if any, stays.
+                    continue
+                if "extra_windows" in contract_entry:
+                    cleaned = []
+                    for extra in contract_entry["extra_windows"]:
+                        if not isinstance(extra, dict):
+                            continue
+                        extra = dict(extra)
+                        ts = _timestamp(extra.get("resets_at"))
+                        if ts is not None and ts <= now:
+                            extra["used_percent"] = None
+                            hours = extra.get("window_hours")
+                            if isinstance(hours, (int, float)) and not isinstance(hours, bool) and math.isfinite(hours) and hours > 0 and hours != 5:
+                                period = hours * 3600
+                                ts += period * (math.floor((now - ts) / period) + 1)
+                            else:
+                                ts = None
+                        extra["resets_at"] = iso_utc(ts) if ts is not None else None
+                        extra["used_percent"] = _pct(extra.get("used_percent")) if extra["resets_at"] else None
+                        cleaned.append(extra)
+                    contract_entry["extra_windows"] = cleaned
                 out[agent] = contract_entry
     except Exception:
         pass
 
     # 3. Manual config (highest priority)
     for agent, spec in (manual or {}).items():
-        if "weekly_reset" in spec:
-            weekly = next_occurrence(spec["weekly_reset"], now, tz_name)
-        elif "weekly_resets_at" in spec:
-            weekly = spec["weekly_resets_at"]
-        else:
+        try:
+            if "weekly_reset" in spec:
+                weekly = next_occurrence(spec["weekly_reset"], now, tz_name)
+            elif "weekly_resets_at" in spec:
+                weekly = spec["weekly_resets_at"]
+            else:
+                continue
+            hours = spec.get("weekly_window_hours", DEFAULT_WEEKLY_HOURS)
+            out[agent] = window(weekly, hours, spec.get("five_hour_resets_at"), "manual", now,
+                                 five_hours=5 if spec.get("five_hour_resets_at") is not None else None)
+        except (ValueError, OverflowError, OSError):
             continue
-        hours = spec.get("weekly_window_hours", DEFAULT_WEEKLY_HOURS)
-        out[agent] = window(weekly, hours, spec.get("five_hour_resets_at"), "manual", now,
-                             five_hours=5 if spec.get("five_hour_resets_at") is not None else None)
-    return {agent: out[agent] for agent in sorted(out)}
+    return {agent: out[agent] for agent in sorted(out) if has_weekly_reset(out[agent])}
+
+
+def has_weekly_reset(entry) -> bool:
+    """True when ``entry`` carries the required ISO ``weekly_resets_at`` (CONTRACT.md §2)."""
+    return isinstance(entry, dict) and isinstance(entry.get("weekly_resets_at"), str) \
+        and bool(entry["weekly_resets_at"])

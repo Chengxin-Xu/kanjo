@@ -13,6 +13,8 @@
 "common.show_all" = "Tout afficher (%d %@)";
 "common.unknown" = "(inconnu)";
 "common.cost_note_default" = "Coût équivalent API estimé d'après les prix publics de l'API. Ne correspond pas aux dépenses réelles de l'abonnement.";
+"common.credits" = "Crédits";
+"common.credits_help" = "Crédits consommés par les agents facturés en crédits (Qoder, WorkBuddy, Trae). Non inclus dans le coût.";
 
 /* Période */
 "timerange.all.short" = "Tout";
@@ -99,7 +101,7 @@
 "settings.refresh_minutes" = "Toutes les %d min";
 "settings.menu_bar_shows" = "Affichage barre des menus";
 "settings.menubar.cost" = "Coût";
-"settings.menubar.tokens" = "Tokens";
+"settings.menubar.tokens" = "Jetons";
 "settings.show_menu_bar_cost" = "Afficher le coût total dans la barre des menus";
 "settings.section.projects" = "Projets";
 "settings.hidden_projects_count" = "Projets masqués : %d";
@@ -128,6 +130,8 @@
 "settings.subscriptions.price" = "Prix mensuel";
 "settings.subscriptions_note" = "« Appliquer » enregistre le jour de renouvellement via le CLI ; « Réinitialiser » restaure la détection. Les agents sans abonnement sont exclus de la période Cycle de facturation.";
 "settings.renews_on_day" = "Renouv. le %d";
+"settings.renews_on_detected_day" = "Renouvellement vers le %d (date d'abonnement)";
+"settings.set_manual_renewal_day" = "Fixer le jour (1–28)…";
 "settings.renews_day_help" = "Jour du mois (1–28)";
 "settings.renews_day_disabled_help" = "La modification nécessite la source de données CLI";
 "settings.open_billing_page" = "Ouvrir la page de facturation";
@@ -268,11 +272,12 @@
 "overview.count.hidden" = " (%d masqués)";
 "overview.count.session.singular" = "%d session";
 "overview.count.session.plural" = "%d sessions";
-"overview.tokens_count" = "%@ tokens";
-"overview.this_week_tokens" = "Cette semaine : %@ tokens";
+"overview.tokens_count" = "%@ jetons";
+"overview.this_week_tokens" = "Cette semaine : %@ jetons";
+"overview.credits_count" = "%@ crédits";
 "overview.help.no_usage_range" = "Aucune utilisation sur cette période.";
-"overview.help.cache_reads" = "%@ des tokens sont des lectures de cache.";
-"overview.help.daily_summed" = "Coût et tokens cumulés à partir des données quotidiennes ; sessions comptabilisées selon l'heure de début.";
+"overview.help.cache_reads" = "%@ des jetons sont des lectures de cache.";
+"overview.help.daily_summed" = "Coût et jetons cumulés à partir des données quotidiennes ; sessions comptabilisées selon l'heure de début.";
 "overview.help.hidden_projects" = "%d projets dans le rapport ; %d masqués de la liste et de la mosaïque.";
 "overview.help.failed_log.singular" = "Plus %d fichier journal non analysé (non comptabilisé dans les sessions).";
 "overview.help.failed_log.plural" = "Plus %d fichiers journaux non analysés (non comptabilisés dans les sessions).";
@@ -323,8 +328,8 @@
 "overview.badge.path_missing_help" = "Aucun des chemins locaux de ce projet n'existe plus.";
 "overview.badge.local" = "local";
 "overview.badge.local_help" = "Aucun dépôt git distant ; identifié par son chemin absolu.";
-"overview.row.subtitle.singular" = "%d session · %@ tokens · actif %@";
-"overview.row.subtitle.plural" = "%d sessions · %@ tokens · actif %@";
+"overview.row.subtitle.singular" = "%d session · %@ jetons · actif %@";
+"overview.row.subtitle.plural" = "%d sessions · %@ jetons · actif %@";
 "overview.row.last_active" = "Dernière activité %@";
 "overview.action.pin" = "Épingler en haut";
 "overview.action.unpin" = "Détacher";
@@ -341,19 +346,19 @@
 "project.subtitle.plural" = "%d sessions · %@";
 "project.no_usage" = "aucune utilisation";
 "project.local_repo" = "dépôt local";
-"project.section.tokens" = "Tokens";
+"project.section.tokens" = "Jetons";
 "project.tokens_total" = "%@ au total";
 "project.breakdown_all_only" = "La ventilation par type (entrée, sortie, cache) n'est disponible que pour « Toutes les dates ».";
 "project.token.input" = "Entrée";
-"project.token.input_help" = "Tokens d'entrée non mis en cache";
+"project.token.input_help" = "Jetons d'entrée non mis en cache";
 "project.token.output" = "Sortie";
-"project.token.output_help" = "Tokens de sortie, réflexion comprise";
+"project.token.output_help" = "Jetons de sortie, réflexion comprise";
 "project.token.thinking" = "Réflexion";
 "project.token.thinking_help" = "Sous-ensemble des sorties ; affiché à titre indicatif, non ajouté au total. Certains agents indiquent 0.";
 "project.token.cache_read" = "Lecture de cache";
-"project.token.cache_read_help" = "Tokens lus depuis le cache de prompt";
+"project.token.cache_read_help" = "Jetons lus depuis le cache de prompt";
 "project.token.cache_write" = "Écriture de cache";
-"project.token.cache_write_help" = "Tokens écrits dans le cache de prompt";
+"project.token.cache_write_help" = "Jetons écrits dans le cache de prompt";
 "project.section.by_agent" = "Par agent";
 "project.no_usage_range" = "Aucune utilisation sur cette période.";
 "project.agent_detail" = "%d sess · %@ tok · %@";
@@ -362,6 +367,7 @@
 "project.section.by_model" = "Par modèle";
 "project.model" = "Modèle";
 "project.cost" = "Coût";
+"project.credits" = "Crédits";
 "project.estimated" = "est.";
 "project.estimated_help" = "Prix inconnu pour ce modèle ; estimé à partir du niveau le plus cher de sa famille.";
 "project.section.by_day" = "Par jour";
@@ -462,14 +468,20 @@
 "disk.block.not_merged" = "non fusionné";
 "disk.block.worktree_remove_failed" = "refusé par git";
 "disk.block.nothing_to_move" = "rien à déplacer";
+"disk.block.move_failed" = "déplacement impossible";
+"disk.block.changed" = "modifié depuis l'aperçu";
+"disk.block.refused" = "refusé";
 "disk.block.explanation.not_merged" = "La branche n'est pas encore fusionnée dans la branche par défaut ; le nettoyage des worktrees fusionnés n'y touche pas.";
 "disk.block.explanation.worktree_remove_failed" = "git worktree remove a refusé ce worktree (par exemple verrouillé ou modifié). Le dossier est resté tel quel.";
 "disk.block.explanation.nothing_to_move" = "Il n'y a rien ici en dehors des entrées listées séparément.";
+"disk.block.explanation.move_failed" = "Le fichier ou le dossier n'a pas pu être déplacé (par exemple s'il est utilisé). Ce qui a déjà été déplacé reste dans la corbeille ; le reste est inchangé.";
+"disk.block.explanation.changed" = "Ce chemin ne correspond plus à l'aperçu dry-run ; l'étape de confirmation l'a donc ignoré.";
+"disk.block.explanation.refused" = "Kanjo ne nettoie jamais ce chemin : c’est un dossier protégé (comme votre dossier personnel ou un dossier système) ou un lien qui pointe ailleurs.";
 
 /* Session */
 "session.untitled" = "(sans titre)";
 "session.share" = "part %@";
-"session.share_help" = "Fraction du coût de cette session attribuée ici. Le coût et les tokens affichés en tiennent déjà compte.";
+"session.share_help" = "Fraction du coût de cette session attribuée ici. Le coût et les jetons affichés en tiennent déjà compte.";
 "session.subagent.singular" = "· %d sous-agent";
 "session.subagent.plural" = "· %d sous-agents";
 "session.subagents_help" = "Les sous-agents suivent l'attribution de la session parente (et son ratio de répartition).";
@@ -507,7 +519,7 @@
 
 /* Rapprochement */
 "reconcile.cost_line" = "Total %@ vs projets %@ + non attribué %@ + exclu %@ = %@";
-"reconcile.tokens_line" = "Tokens %@ vs somme %@";
+"reconcile.tokens_line" = "Jetons %@ vs somme %@";
 "reconcile.sessions_line" = "Sessions %@ vs somme %@";
 "reconcile.diff" = " · écart %@";
 "reconcile.contract_invariant" = "Invariant du contrat de données : totaux = somme(projets) + non attribué + exclu (tolérance de coût 0,01 $).";
@@ -517,14 +529,19 @@
 "ios.updated_device" = "Mis à jour %@ · %@";
 "ios.empty.title" = "Aucun instantané";
 "ios.empty.body" = "Activez la synchronisation iCloud dans Kanjo sur votre Mac pour voir votre usage ici.";
+"ios.empty.signed_out.title" = "iCloud n’est pas disponible sur cet iPhone";
+"ios.empty.signed_out.body" = "Kanjo lit votre usage depuis iCloud. Dans Réglages → Compte Apple, connectez-vous (ou saisissez à nouveau votre mot de passe si demandé) avec le même identifiant Apple que votre Mac, puis touchez Réessayer.";
+"ios.empty.signed_out.open_settings" = "Ouvrir Réglages";
 "ios.empty.account" = "Le code du compte iCloud de cet iPhone est %@. Si les réglages de Kanjo sur le Mac affichent un autre code, les deux appareils utilisent des identifiants Apple différents.";
 "ios.error.title" = "Impossible de charger l'instantané";
 "ios.error.missing_payload" = "L'instantané ne contient aucune donnée.";
 "ios.loading" = "Chargement…";
+"ios.all_projects" = "Tous les projets";
 "ios.all_models" = "Tous les modèles";
 "ios.quota_used" = "%@ utilisé";
 "ios.quota_no_data" = "Aucune donnée de quota";
 "ios.projects" = "Projets";
+"ios.agents" = "Agents";
 "ios.language" = "Langue";
 "ios.empty.try_sample" = "Voir les données d'exemple";
 "ios.sample.banner" = "Données d'exemple · Activez iCloud sur votre Mac pour voir votre usage";
@@ -533,6 +550,37 @@
 "ios.empty.step1" = "Installez Kanjo sur votre Mac (gratuit et open source sur GitHub)";
 "ios.empty.step2" = "Ouvrez Réglages Kanjo → Général et activez la synchronisation iCloud";
 "ios.empty.step3" = "Assurez-vous que les deux appareils utilisent le même identifiant Apple";
+
+/* Widgets iOS */
+"ios.widget.today.name" = "Aujourd'hui";
+"ios.widget.today.desc" = "Coût du jour, évolution par rapport à hier et barre thermique récente.";
+"ios.widget.quota.name" = "Quota";
+"ios.widget.quota.desc" = "Utilisation des quotas 5 heures et hebdomadaire avec l'heure de réinitialisation.";
+"ios.widget.quota_ring.name" = "Anneau de quota";
+"ios.widget.quota_ring.desc" = "Pourcentage du quota hebdomadaire utilisé en un coup d'œil.";
+"ios.widget.today_quota.name" = "Aujourd'hui + 5 h";
+"ios.widget.today_quota.desc" = "Coût du jour et quota 5 heures avec l'heure de réinitialisation.";
+"ios.widget.inline.name" = "Aujourd'hui en ligne";
+"ios.widget.inline.desc" = "Coût du jour au-dessus de l'horloge de l'écran verrouillé.";
+"ios.widget.usage.name" = "Utilisation";
+"ios.widget.usage.desc" = "Coût, jetons et crédits du jour, avec le quota de trois agents au plus.";
+"ios.widget.today_title" = "Aujourd'hui";
+"ios.widget.inline_today" = "Aujourd'hui %@";
+"ios.widget.vs_yesterday" = "%@ vs hier";
+"ios.widget.updated_at" = "Mis à jour %@";
+"ios.widget.hours_ago" = "il y a %d h";
+"ios.widget.days_ago" = "il y a %d j";
+"ios.widget.setup_sync" = "Ouvrez Kanjo pour configurer la synchro";
+"ios.widget.quota_reset" = "Réinitialisé";
+"ios.widget.sample" = "Exemple";
+"ios.widget.no_quota" = "Aucune donnée de quota";
+"ios.widget.five_hour_short" = "5 h";
+"ios.widget.weekly_short" = "7 j";
+"ios.widget.resets_at" = "Réinit. %@";
+"ios.widget.seven_day_total" = "Total 7 j";
+"ios.widget.daily_average" = "Moy. / jour";
+"ios.widget.intent.agent" = "Agent";
+"ios.widget.intent.auto" = "Automatique (le plus récent)";
 
 /* Gestion des comptes Antigravity */
 "overview.agy.title_quota_week" = "Comptes Antigravity · ce quota hebdomadaire (depuis %@)";
@@ -567,10 +615,10 @@
 "settings.appearance.system" = "Système";
 "agents.empty" = "Aucune utilisation d'agent sur cette période.";
 "agents.proportion_other" = "Autres";
-"agents.tokens_share_help" = "Part des tokens totaux sur cette période";
+"agents.tokens_share_help" = "Part des jetons totaux sur cette période";
 "agents.row.expand_help" = "Survoler pour prévisualiser, cliquer pour épingler";
 "agents.row.collapse_help" = "Cliquer ou appuyer sur Échap pour fermer";
-"agents.detail.tokens" = "Tokens";
+"agents.detail.tokens" = "Jetons";
 "agents.detail.cache_hit" = "Taux de cache";
 "agents.detail.performance" = "Performance";
 "agents.detail.output_speed" = "Vitesse de sortie";

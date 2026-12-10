@@ -202,16 +202,27 @@ def parse_file(path: str, subagent_of: Optional[str] = None, agent: str = "pi") 
             if not isinstance(usage, dict):
                 continue
 
-            inp = int(usage.get("input") or 0)
-            out = int(usage.get("output") or 0)
-            cache_read = int(usage.get("cacheRead") or usage.get("cache_read") or 0)
-            cache_write = int(usage.get("cacheWrite") or usage.get("cache_write") or 0)
-            reasoning = int(usage.get("reasoning") or usage.get("reasoningTokens") or usage.get("reason") or 0)
+            try:
+                inp = int(usage.get("input") or 0)
+                out = int(usage.get("output") or 0)
+                cache_read = int(usage.get("cacheRead") or usage.get("cache_read") or 0)
+                cache_write = int(usage.get("cacheWrite") or usage.get("cache_write") or 0)
+                reasoning = int(usage.get("reasoning") or usage.get("reasoningTokens") or usage.get("reason") or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
             thinking = min(reasoning, out) if out else reasoning
 
             model = msg.get("model") or current_model or "unknown"
-            mid = msg.get("responseId") or msg.get("id") or obj.get("id") or f"line_{idx}"
-            key = f"{agent}:{session.id}:{mid}" if mid else None
+            # /fork copies entries unchanged into a new session id, so keys
+            # must not include the session id when the entry can be identified.
+            response_id = msg.get("responseId")
+            entry_id = msg.get("id") or obj.get("id")
+            if response_id:
+                key = f"{agent}:resp:{response_id}"
+            elif entry_id:
+                key = f"{agent}:entry:{entry_id}:{obj.get('timestamp') or msg.get('timestamp') or ''}"
+            else:
+                key = f"{agent}:{session.id}:line_{idx}"
 
             messages.append(
                 Message(

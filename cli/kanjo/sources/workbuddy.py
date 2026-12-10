@@ -187,6 +187,19 @@ def _extract_usage(item: dict) -> Optional[Dict[str, Any]]:
     )
     message_id = provider.get("messageId") or item.get("messageId") or item.get("id") or ""
 
+    # WorkBuddy bills in credits and reports the charge next to the token counts.
+    credits = 0.0
+    for source in (raw, normalized, item_usage, message_usage):
+        if not isinstance(source, dict):
+            continue
+        for key in ("credit", "credits"):
+            val = source.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                credits = float(val)
+                break
+        if credits:
+            break
+
     return {
         "input": input_tokens,
         "output": output,
@@ -195,6 +208,7 @@ def _extract_usage(item: dict) -> Optional[Dict[str, Any]]:
         "thinking": thinking,
         "model": str(model),
         "message_id": str(message_id),
+        "credits": credits,
     }
 
 
@@ -231,7 +245,8 @@ def parse_file(path: str, subagent_of: Optional[str] = None, agent: str = "workb
             if not isinstance(item, dict):
                 continue
 
-            ts = _parse_ts(item.get("timestamp") or (item.get("message") or {}).get("timestamp"))
+            message = item.get("message") if isinstance(item.get("message"), dict) else {}
+            ts = _parse_ts(item.get("timestamp") or message.get("timestamp"))
             if ts is not None:
                 if session.origin_ts is None:
                     session.origin_ts = ts
@@ -317,6 +332,7 @@ def parse_file(path: str, subagent_of: Optional[str] = None, agent: str = "workb
                     thinking=usage.get("thinking", 0),
                     cwd=session.cwd,
                     key=key,
+                    credits=usage.get("credits", 0.0),
                 )
                 messages.append(m)
 

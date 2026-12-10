@@ -76,6 +76,32 @@ public sealed class CliRunnerTests : KanjoTestCase
     }
 
     [Fact]
+    public void TestChildTimeZoneIsNotSetByTheApp()
+    {
+        // The Windows C runtime misreads an IANA TZ (e.g. "Asia/Shanghai") as UTC with US DST
+        // rules, so the app must pass the parent's TZ through unchanged (usually: unset).
+        var dir = TempDir();
+        var cli = FakeCliDir();
+        string python;
+        if (OperatingSystem.IsWindows())
+        {
+            python = Path.Combine(dir, "python.cmd");
+            File.WriteAllText(python, "@echo off\r\nif defined TZ (echo [%TZ%]) else (echo [])\r\n");
+        }
+        else
+        {
+            python = Path.Combine(dir, "python");
+            File.WriteAllText(python, "#!/bin/sh\necho \"[${TZ-}]\"\n");
+            File.SetUnixFileMode(python,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        var runner = new CliRunner { PythonExecutable = python, WorkingDirectory = cli };
+        var result = runner.Run(["export"]);
+        var inherited = Environment.GetEnvironmentVariable("TZ") ?? "";
+        Assert.Equal($"[{inherited}]", result.Stdout.Trim());
+    }
+
+    [Fact]
     public void TestCliDataSourceReadsStdout()
     {
         var python = FakePython(("-m kanjo export", 0, """{"ok":1}""", ""));
@@ -261,5 +287,68 @@ public sealed class CliRunnerTests : KanjoTestCase
         {
             Environment.SetEnvironmentVariable("PATH", old);
         }
+    }
+}
+
+public sealed class ProcessRegressionTests : KanjoTestCase
+{
+    [Fact]
+    public void TimeoutIncludesWritingStdin()
+    {
+        var python = CliRunner.ResolvePython();
+        Assert.NotNull(python);
+        var args = python.Value.Prefix.Concat(["-c", "import time; time.sleep(3)"]).ToArray();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var result = ProcessRunner.Run(python.Value.Executable, args, timeout: TimeSpan.FromMilliseconds(300), stdinText: new string('x', 2_000_000));
+        Assert.True(result.TimedOut);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2));
+    }
+}
+
+public sealed class ProcessLifetimeTests
+{
+    [Fact]
+    public void DisposingLifetimeKillsTrackedChild()
+    {
+        var python = CliRunner.ResolvePython();
+        Assert.NotNull(python);
+        var start = new System.Diagnostics.ProcessStartInfo(python.Value.Executable) { UseShellExecute = false };
+        foreach (var arg in python.Value.Prefix.Concat(["-c", "import time; time.sleep(30)"])) start.ArgumentList.Add(arg);
+        using var process = System.Diagnostics.Process.Start(start)!;
+        using var lifetime = new ProcessLifetime();
+        using var registration = lifetime.Track(process);
+        lifetime.Dispose();
+        Assert.True(process.WaitForExit(5000));
+    }
+
+    [Fact]
+    public async Task CancellationKillsRunningChild()
+    {
+        var python = CliRunner.ResolvePython();
+        Assert.NotNull(python);
+        using var cancellation = new CancellationTokenSource();
+        var path = Path.Combine(Path.GetTempPath(), $"kanjo-process-{Guid.NewGuid():N}");
+        try
+        {
+            var args = python.Value.Prefix.Concat(["-c", "import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(30)", path]).ToArray();
+            var run = Task.Run(() => ProcessRunner.Run(python.Value.Executable, args, cancellationToken: cancellation.Token));
+            Assert.True(SpinWait.SpinUntil(() => File.Exists(path), TimeSpan.FromSeconds(5)));
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await run.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void DrainsBothPipesAndPreservesArgumentsAndUnicode()
+    {
+        var python = CliRunner.ResolvePython();
+        Assert.NotNull(python);
+        var value = "路径 with spaces \"quote\"";
+        var args = python.Value.Prefix.Concat(["-c", "import sys; sys.stderr.write('é'*100000); print(sys.argv[1])", value]).ToArray();
+        var result = ProcessRunner.Run(python.Value.Executable, args, timeout: TimeSpan.FromSeconds(5));
+        Assert.False(result.TimedOut);
+        Assert.Equal(value, result.Stdout.Trim());
+        Assert.Equal(new string('é', 100000), result.Stderr);
     }
 }

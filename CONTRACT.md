@@ -80,7 +80,7 @@ UI 是 macOS 菜单栏 SwiftUI 应用。它有两种取数方式：
   "antigravity_accounts": {                   // 可选：Antigravity 账号使用量与登录状态；无历史账号且无保存登录时不出现；--mobile / --family-report / --public-summary 导出不含该字段
     "window_start": "2026-11-06T10:00:00Z",   // 本额度周起点（优先取 live quota window 下 weekly_resets_at - weekly_window_hours；无有效额度周则取 subscriptions 账期起点；否则为 now - 7 天）
     "window_kind": "quota_week",              // "quota_week" | "billing_cycle" | "last_7_days"
-    "current": "alex@example.com",            // 最新 launch span 检测到的当前账号，或 null
+    "current": "alex@example.com",            // 最新 launch span 检测到的当前 agy 账号，或 null
     "accounts": [                             // 所有历史记录中见过的账号（全周期），加上已保存登录的账号；用量指标覆盖 [window_start, now]
       {
         "email": "alex@example.com",
@@ -112,11 +112,15 @@ UI 是 macOS 菜单栏 SwiftUI 应用。它有两种取数方式：
         "messages": 142
       }
     ],
-    "unknown": {                              // 本窗口未归属到账号的 Antigravity 消息用量（桌面版等）
+    "unknown": {                              // 本窗口未归属到账号的 Antigravity 消息用量
       "tokens": 12000,
       "cost_usd": 0.096
     }
   },
+  // 账号归属：agy 会话按 agy 启动日志归属；桌面客户端会话只按 Kanjo 自己的登录记录
+  // （数据目录下的 antigravity-app-logins.jsonl，每次扫描读一次客户端 app_storage.json 的
+  // agy.onboarding.lastLoginUsername）归属：消息前后最近两条记录账号相同则归该账号，
+  // 晚于最后一条记录 2 小时内归最后一条的账号，其余（含开始记录之前）为未知。
   "totals": { /* Aggregate */ },
   "projects": [ /* Project */ ],              // 按 cost 降序
   "perf_by_day": [ /* PerfByDay */ ],         // 可选：按 day × agent × model 累加的输出速度与 TTFT 直方图；无样本时不出现；--mobile / --family-report / --public-summary 不含
@@ -129,7 +133,7 @@ UI 是 macOS 菜单栏 SwiftUI 应用。它有两种取数方式：
 ```
 
 **不变量**：`totals.cost == sum(projects[].cost) + buckets.unattributed.cost + buckets.excluded.cost`
-（浮点误差容忍 0.01）。tokens 和 sessions 同理。UI 可以用它做对账显示。
+（浮点误差容忍 0.01）。tokens、sessions 与 credits（`totals.credits`）同理。UI 可以用它做对账显示。
 
 - `parse_failed` 没有金额，不参与不变量。不变量覆盖的是**所有成功解析的日志**。
 - `sessions` 的口径是「各项之和」：按比例拆分的会话在每个项目各算 1，所以 `totals.sessions` 可能大于真实会话数。
@@ -157,6 +161,7 @@ UI 是 macOS 菜单栏 SwiftUI 应用。它有两种取数方式：
 ```jsonc
 {
   "cost": 12.34,          // USD，保留 4 位小数
+  "credits": 0.0,         // 按 credits 计费的 agent（Qoder、WorkBuddy、Trae）消耗的 credits，保留 4 位小数；其余 agent 为 0
   "tokens": Tokens,
   "sessions": 10,         // 去重后的会话数；按比例拆分的会话在每个项目各算 1
   "first_active": "2026-08-01",   // YYYY-MM-DD，按顶层 timezone 划分，可为 null
@@ -177,7 +182,7 @@ UI 是 macOS 菜单栏 SwiftUI 应用。它有两种取数方式：
 | agent | label |
 |---|---|
 | `claude` | Claude Code |
-| `antigravity` | Antigravity CLI |
+| `antigravity` | Antigravity |
 | `codex` | Codex CLI |
 | `grok` | Grok CLI |
 | `qwen` | Qwen Code |
@@ -204,9 +209,22 @@ UI 是 macOS 菜单栏 SwiftUI 应用。它有两种取数方式：
 | `prime_agent` | Prime Agent |
 | `omp` | OMP |
 | `deepseek_harness` | DeepSeek Harness |
+| `trae` | Trae |
+| `trae_cn` | Trae CN |
 | `qwenwork` | QwenWork |
 
 后续接入的 agent 在此表追加。UI 对未知 key 要能正常显示（用 label 兜底）。
+
+上表是 agent 级的 label（`by_agent`、合计、额度、套餐都用它）。同一个 agent 有多个来源时，**会话**（Session）的 `label` 用来源名，`agent` 不变：
+
+| agent | 来源 | 会话 label |
+|---|---|---|
+| `antigravity` | 桌面客户端（`~/.gemini/antigravity/conversations`、`~/.gemini/antigravity-ide/conversations`） | Antigravity App |
+| `antigravity` | CLI（`~/.gemini/antigravity-cli/conversations` 及其他目录） | agy |
+
+- 子代理对话跟随主对话的来源。
+- 来源随会话存进账本；没记来源的老账本行按它记录的数据库路径判断，路径也判断不了的标 `agy`。
+- UI 汇总到 agent 一级时（含只出现在桶里的会话）用 agent 级 label，不用会话的来源名。
 
 ---
 
@@ -214,7 +232,7 @@ UI 是 macOS 菜单栏 SwiftUI 应用。它有两种取数方式：
 
 ```jsonc
 {
-  "id": "github.com/cclank/tokei",     // 规范化 remote，或无 remote 时的绝对路径
+  "id": "github.com/cclank/tokei",     // 规范化 remote，或无 remote 时的绝对路径（无 remote 的仓库根目录，或不在 git 仓库里的工作目录本身）
   "name": "tokei",                      // 显示名：remote 最后一段或目录名
   "remote": "github.com/cclank/tokei",  // 无 remote 时为 null
   "paths": [                            // 映射到此项目的所有本地路径，含 worktree
@@ -224,19 +242,20 @@ UI 是 macOS 菜单栏 SwiftUI 应用。它有两种取数方式：
 
   // Aggregate 字段直接平铺
   "cost": 80.1,
+  "credits": 0.0,
   "tokens": Tokens,
   "sessions": 40,
   "first_active": "2026-08-01",
   "last_active": "2026-10-22",
 
   "by_agent": [
-    { "agent": "claude", "label": "Claude Code", "cost": 60.0, "tokens": Tokens, "sessions": 30 }
+    { "agent": "claude", "label": "Claude Code", "cost": 60.0, "credits": 0.0, "tokens": Tokens, "sessions": 30 }
   ],
   "by_model": [
-    { "model": "claude-opus-5-5", "agent": "claude", "cost": 50.0, "tokens": Tokens, "estimated": false }
+    { "model": "claude-opus-5-5", "agent": "claude", "cost": 50.0, "credits": 0.0, "tokens": Tokens, "estimated": false }
   ],
   "by_day": [
-    { "day": "2026-10-22", "cost": 3.2, "tokens": 120000,     // 按 day 升序；tokens 是 total
+    { "day": "2026-10-22", "cost": 3.2, "credits": 0.0, "tokens": 120000,     // 按 day 升序；tokens 是 total
       "by_agent": { "claude": 2.1, "codex": 1.1 },             // 当天各 agent 的 cost，和等于 cost；没用过的 agent 不出现
       "by_agent_tokens": { "claude": 80000, "codex": 40000 } } // 当天各 agent 的 tokens.total，和等于 tokens
   ],
@@ -249,6 +268,7 @@ UI 是 macOS 菜单栏 SwiftUI 应用。它有两种取数方式：
 
 - `by_agent`、`by_model` 按 cost 降序。
 - `by_model.estimated = true` 表示该模型价格是按家族回退估的。
+- 新版导出和手机快照中的项目和未归属／排除桶可带 `by_model_by_day`。每项以 `day`、`model`、`agent` 标识，含 `cost`、`tokens`、`estimated`，有 credits 时还有 `credits`，用于日期筛选时直接汇总日内模型用量。旧报告可能缺少此数组。
 - `by_day` 覆盖项目活跃的每一天，没活动的天不出现。每天的 `by_agent` 是 {agent key: cost}，
   各项之和等于当天 `cost`（容忍 0.01）。UI 遇到缺这个字段的旧数据要能回退到项目级的主力 agent。
 - `by_branch`：项目下**没有任何会话带分支**时给空数组；否则分支未知的会话归 `"(unknown)"`。按 cost 降序。
@@ -270,6 +290,7 @@ UI 是 macOS 菜单栏 SwiftUI 应用。它有两种取数方式：
   "branch": "release-1.4.5",          // 可为 null
   "models": ["claude-opus-5-5", "claude-haiku-5-5"],
   "cost": 4.21,                        // 此会话归到本项目的那部分
+  "credits": 0.0,                      // 此会话归到本项目的 credits；按 credits 计费的 agent 才有非 0 值
   "tokens": Tokens,                    // 同上，已按 share 拆分
   "share": 1.0,                        // 归到本项目的比例，0 < share <= 1
   "attribution": "dominant",           // 见下表
@@ -284,7 +305,7 @@ UI 是 macOS 菜单栏 SwiftUI 应用。它有两种取数方式：
 |---|---|
 | `dominant` | 文件操作信号 ≥ 阈值，整个会话归此项目 |
 | `split` | 多项目按比例拆分，`share < 1` |
-| `cwd` | 零文件信号，按 cwd 归属 |
+| `cwd` | 零文件信号，按 cwd 归属（含不在 git 仓库里的文件夹自成的项目，见 ATTRIBUTION.md 4.3） |
 | `scratchpad` | 零文件信号，按 scratchpad 路径归属 |
 | `override` | 用户配置强制归属 |
 
@@ -422,11 +443,14 @@ CLI 把每个解析过的会话永久存入账本 `~/.local/share/kanjo/ledger.j
 - Worktree 条目来源：Codex 的 `~/.codex/worktrees/*`（`codex:worktree:<相对路径>`）；Claude Code 草稿目录（`/tmp/claude-<uid>`）里最多 6 层深的 linked worktree（`.git` 是指向 `<repo>/.git/worktrees/<name>` 的文件；跳过 `node_modules` / `.build` / `.git` / `DerivedData` 等，不进入已找到的 worktree），id 为 `claude:worktree:<相对草稿根目录的路径>`；已知仓库（来自 `kanjo export` 的仓库缓存）下的 `<repo>/.claude/worktrees/*`，id 为 `claude:repo-worktree:<仓库目录名>/<名字>`。
 - Claude 草稿目录按会话拆分：每个 `<project>/<session>` 目录是一条 `claude:scratch:<project>/<session>`（不含其中的 worktree），`claude:scratch` 只剩根目录和项目目录里零散的文件。各条目字节数互不重叠。`kanjo disk clean claude:scratch` 表示“全部 Claude 草稿条目”（每条各自判断 `blocked`）；清理含有其他条目的目录时只移动它们之外的内容，worktree 原地保留。
 - `merged`（worktrees 条目，新增字段，旧客户端可忽略）：离线判断，默认分支依次取 `origin/HEAD` 指向的分支（如 `origin/main`）、`origin/main`、`origin/master`、本地 `main`、`master`。HEAD 是默认分支的祖先即为已合并；或 squash 合并：从 merge-base 到 HEAD 改动过的每个文件在默认分支末端内容完全相同（分支上删掉的文件在默认分支上也不存在），且分支至少有一个提交。git 失败或找不到默认分支时为 `null`。结果按（路径，HEAD sha，默认分支 sha）缓存。
-- 已合并 worktree 的 `blocked`：有未提交改动（含未被忽略的未跟踪文件）→ `uncommitted_changes`；一小时内有文件写入，或有进程的工作目录在里面（`lsof`，仅 POSIX，尽力而为）→ `active`。未合并或 `merged` 为 `null` 的 worktree 仍按 24 小时规则。
+- 已合并 worktree 的 `blocked`：有未提交改动（含未被忽略的未跟踪文件）→ `uncommitted_changes`；一小时内有文件写入，或有进程的工作目录或打开的文件在里面（`lsof`，仅 POSIX，尽力而为）→ `active`；`lsof` 不可用或超时时视为未知，同样记 `active`。未合并或 `merged` 为 `null` 的 worktree 仍按 24 小时规则。
+- `scratch` 条目在 24 小时规则之外：mtime 已空闲时用一次全局 `lsof`（列出各进程的 cwd 与打开文件路径）判断是否占用；探测未知时 `blocked` 含 `active`。`kanjo disk clean` 整次调用对 `scratch` 再跑一次同样的全局探测（不是按条目各探一次）。
 - `kind` 与 `deletable` 的默认对应：`cache` → always；`sessions` → after_import；`scratch` / `worktrees` → when_clean；`memory`（如 Antigravity 的跨会话记忆）→ never；`other` → never。
 - `kanjo disk clean <id>... [--older-than 30d] [--dry-run] [--yes]`：只对 `blocked` 为空的条目生效；文件移入 `~/.Trash/kanjo-<时间戳>/`，不直接删除；git worktree 通过主仓库 `git worktree remove` 拆除；没有 `--yes` 时等同 `--dry-run`。输出 JSON：`{ "moved": [...路径], "freed_bytes": N, "skipped": [{ "id", "reason" }] }`。
   - Windows 上没有 `~/.Trash`：文件和目录交给回收站（`SHFileOperationW`，`FOF_ALLOWUNDO`），结果里额外带 `"trash_dir": "Recycle Bin"`（字面字符串，不是路径）。`moved` / `freed_bytes` / `skipped` 的含义不变；被别的程序占用而移不动的文件是单条 `{ "id": <条目 id>, "reason": "move_failed" }`，不影响同一条目里的其他文件。显式给了 `trash_dir`（或 `KANJO_TRASH_DIR`）时仍按普通目录移动。
+  - 按文件移动（如 `--older-than`）中途失败时：`moved` / `freed_bytes` 仍列出已成功移动的路径与字节；未移动的文件出现在 `skipped` 里（`id` 为文件路径，`reason` 为 `move_failed`），并可能再加一条条目级的 `move_failed`。
 - `kanjo disk clean --merged-worktrees [--dry-run] [--yes]`：在给定的 id 之外，选中所有 `merged == true` 的 worktree 条目，照常经过 `blocked` 检查后用 `git worktree remove`（从不加 `--force`，从不删除分支和提交）拆除；`moved` 列出拆除的路径，`freed_bytes` 是释放的字节数。未合并（或无法判断）的 worktree 出现在 `skipped` 里，`reason` 为 `"not_merged"`；被阻止的为 `blocked` 里的原因（`uncommitted_changes` / `active`）；git 拒绝时 `reason` 为 `"worktree_remove_failed"`，并可能附带 `"detail"`（git 的第一行错误信息）。不带 id 也不带 `--merged-worktrees` 时退出码 2。
+- `--only-paths -` 从 stdin 读取 dry-run 的 `moved` JSON 路径数组，`--only-paths JSON` 也接受内联数组；只移动数组中仍通过检查的路径，其他候选路径及不再可移动的预览路径以 `changed` 跳过。空数组不移动任何路径。
 - `skipped[].reason` 还可能是 `"nothing_to_move"`：目录里除了其他条目之外没有可移动的内容。
 - UI 永远不自己删文件，只调用 `kanjo disk clean`，并且先用 `--dry-run` 展示将要移动的内容，用户确认后再带 `--yes` 执行。
 
@@ -440,11 +464,12 @@ CLI 把每个解析过的会话永久存入账本 `~/.local/share/kanjo/ledger.j
 "mobile": { "trimmed": true, "hidden_project_names": false }
 ```
 
-- `subscriptions`：保留，但剥离 `account` 字段（保护隐私）。
-- 每个项目只保留 `id`、`name`、`cost`、`tokens`、`sessions`、`first_active`、`last_active`、`by_agent`、`by_model`、`by_day`、`sessions_detail`；去掉 `config`、`paths`、`remote`、`path_missing`、`by_branch`。
-- `sessions_detail` 是精简会话：每项只保留 `agent`、`started`、`ended`、`cost`、`tokens`（只有 `total`）、`models`；**不含** `id`、`title`、`cwd`、`branch`、`label`、`share`、`attribution`、`subagents`、`by_day`，也不含任何路径或文件名。iOS 端的 Session 解码把这些缺失字段当作可选（`id`/`label` 由 agent 与时间兜底）。
-- `buckets`：`unattributed` / `excluded` 保留 Aggregate 字段和同样精简的 `sessions_detail`；`parse_failed` 只留 `sessions`（不含 `files` 路径）。
-- `--hide-project-names`（只能和 `--mobile` 一起用）：项目名按 cost 顺序替换为 `Project 1`…`Project N`，`id` 替换为原 id 的 sha256 前 12 位十六进制，`mobile.hidden_project_names` 为 `true`。顺序不变。精简会话里没有任何字段能暴露项目名、路径或远程地址。
+- `subscriptions`：保留，但剥离 `account` 字段（保护隐私）。`quota_windows` 只保留文档列出的额度字段，不包含账号标识。
+- 项目 `id` 使用当前导出顺序生成的 `project-1`…`project-N`，不包含路径或仓库地址；顺序改变时 id 可能改变。
+- 每个项目只保留 `id`、`name`、`cost`、`credits`、`tokens`、`sessions`、`first_active`、`last_active`、`by_agent`、`by_model`、`by_day`、可选的 `by_model_by_day`、`sessions_detail`；去掉 `config`、`paths`、`remote`、`path_missing`、`by_branch`。
+- `sessions_detail` 是精简会话：每项只保留 `agent`、`started`、`ended`、`cost`、`credits`、`tokens`（只有 `total`）、`models`；**不含** `id`、`title`、`cwd`、`branch`、`label`、`share`、`attribution`、`subagents`、`by_day`，也不含任何路径或文件名。iOS 端的 Session 解码把这些缺失字段当作可选（`id`/`label` 由 agent 与时间兜底）。
+- `buckets`：`unattributed` / `excluded` 保留 Aggregate 字段、可选的 `by_model_by_day` 和同样精简的 `sessions_detail`；`parse_failed` 只留 `sessions`（不含 `files` 路径）。
+- `--hide-project-names`（只能和 `--mobile` 一起用）：项目名按 cost 顺序替换为 `Project 1`…`Project N`，`id` 使用上述不依赖项目名的序号，`mobile.hidden_project_names` 为 `true`。顺序不变。精简会话里没有任何字段能暴露项目名、路径或远程地址。
 - `--gzip`：把 JSON 以 gzip 压缩后写到 stdout（二进制，无缩进）；`-o` 时写入文件。适合 Mac app 直接上传。
 - `--reuse-within SECONDS`：若 `export-last.json` 在最近 `SECONDS` 秒内刚扫描过（且不早于当前时间），即使日志指纹已变化也直接复用其中的报告，不重新扫描；不传该参数时按原指纹规则判断。
 

@@ -4,7 +4,7 @@ Price data is reused from Tokei (https://github.com/cclank/tokei, MIT License):
 
 * ``pricing.json``            -- copy of Tokei's OpenRouter-derived catalog
                                  (Tokei commit 67bb6db, 2026-09-23).
-* ``pricing_overrides.json``  -- copy of Tokei's local corrections and aliases.
+* ``pricing_overrides.json``  -- local corrections, aliases and newer API prices.
 * ``BUILTIN_PRICES`` below    -- Tokei's ``_DEFAULT_PRICES`` (official API prices
                                  for models the catalog had not listed yet).
 
@@ -62,10 +62,19 @@ BUILTIN_PRICES = {
     "tencent/hy3": {"in": 0.14, "out": 0.58, "cache_read": 0.035, "cache_write": 0.0},
 }
 
-# Tokei's _CLAUDE_LONG_PROMPT_TIERS: (prompt token limit, multiplier for the whole request).
+# (prompt token limit, input/cache multiplier, output multiplier).
 LONG_PROMPT_TIERS = {
-    "anthropic/claude-haiku-5.5": (100_000, 5.0),
+    "anthropic/claude-haiku-5.5": (100_000, 5.0, 5.0),
+    "openai/gpt-6.2-astra": (272_000, 2.0, 1.5),
+    "openai/gpt-6.2-sol": (272_000, 2.0, 1.5),
 }
+
+
+def apply_long_prompt_tier(cost, tier, prompt_tokens, output_cost):
+    limit, input_multiplier, output_multiplier = tier
+    if prompt_tokens <= limit:
+        return cost
+    return cost * input_multiplier + output_cost * (output_multiplier - input_multiplier)
 
 # Family keyword -> representative id. Tier keywords use Tokei's _FAMILY table;
 # vendor-only names (no tier in the name) fall back to the vendor's most
@@ -158,12 +167,13 @@ class PriceBook:
     def sig(self) -> str:
         if not hasattr(self, "_sig"):
             import hashlib
-            self._sig = hashlib.sha1(json.dumps(sorted(self.prices.items())).encode("utf-8")).hexdigest()
+            self._sig = hashlib.sha1(json.dumps(["resolver-v6", sorted(self.prices.items()), sorted(self.aliases.items()), sorted(LONG_PROMPT_TIERS.items())]).encode("utf-8")).hexdigest()
         return self._sig
 
     # ---- catalog helpers -------------------------------------------------
     def known(self, model_id):
-        return bool(model_id) and model_id in self.prices
+        price = self.prices.get(model_id)
+        return bool(price) and all((price.get(k) or 0) >= 0 for k in ("in", "out", "cache_read", "cache_write"))
 
     @staticmethod
     def _model_line(name):
@@ -253,6 +263,7 @@ class PriceBook:
         m = re.sub(r"-trial$", "", m)
         if m.startswith("grok") or m.startswith("x-ai/grok") or m.startswith("xai/grok"):
             m = re.sub(r"-(?:build-fast|build)$", "", m)
+        m = re.sub(r"(^|/)claude-(\d+)-(\d)-(opus|sonnet|haiku)(?=-|$)", r"\1claude-\2.\3-\4", m)
         seg = m.rsplit("/", 1)[-1]
         if seg.startswith("muse-"):
             return "meta/" + seg
@@ -292,6 +303,26 @@ class PriceBook:
         if not raw or raw.lower() == "unknown":
             return AGENT_DEFAULT.get(agent or "", GLOBAL_DEFAULT), True
 
+        # Preserve catalog entries with meaningful dated/variant names first.
+        direct = self.aliases.get(raw.lower()) or self.normalize(raw)
+        if self.known(direct):
+            return direct, False
+
+        # Cloud provider wrappers identify the same underlying model.
+        clean = raw.lower()
+        clean = re.sub(r"^(?:bedrock|vertex|models)/", "", clean)
+        clean = re.sub(r"^(?:(?:us|eu|ap|global)\.)?anthropic\.", "", clean)
+        clean = re.sub(r"-v\d+:\d+$", "", clean)
+        clean = re.sub(r"@\d{8}$", "", clean)
+        clean = re.sub(r"(?:-(?:latest|thinking|high|medium|low|\d{8}|\d{4}-\d{2}-\d{2}|\d{4}))+$", "", clean)
+        clean = re.sub(r"(^|/)claude-(\d+)-(\d)-(opus|sonnet|haiku)(?=-|$)", r"\1claude-\2.\3-\4", clean)
+        # Only interpret a dashed version as a decimal for these model families.
+        clean = re.sub(r"((?:claude-(?:opus|sonnet|haiku)|gpt)-\d+)-(\d{1,2})(?=-|$)", r"\1.\2", clean)
+        normalized = self.aliases.get(clean) or self.normalize(clean)
+        if self.known(normalized):
+            return normalized, False
+        raw = clean
+
         is_free = bool(re.search(r"[:\-]free$", raw, re.IGNORECASE))
         free_base = re.sub(r"[:\-]free$", "", raw, flags=re.IGNORECASE) if is_free else raw
 
@@ -318,7 +349,7 @@ class PriceBook:
             variants.append("-".join(parts[:cut]))
         for candidate in variants:
             alias = self.aliases.get(candidate)
-            if self.known(alias):
+            if self.known(alias) and self._same_family(alias, norm):
                 return alias, True
             cand_norm = self.normalize(candidate)
             if self.known(cand_norm) and self._same_family(cand_norm, norm):
@@ -327,13 +358,41 @@ class PriceBook:
             pred = self._predecessor(candidate)
             if pred and self._same_family(pred, norm):
                 return pred, True
+        # A named tier must never be silently dropped by a family fallback.
+        tiers = self._tiers(norm)
+        if tiers:
+            vendor, _, name = (norm or "").rpartition("/")
+            family = name.split("-")[0]
+            requested_tokens = set(re.findall(r"[a-z]+", name))
+            modalities = {"image", "audio", "search", "realtime", "tts", "transcribe", "embedding"}
+            matches = [model_id for model_id in self.prices
+                       if model_id.startswith(vendor + "/" + family)
+                       and self._tiers(model_id) == tiers and ":" not in model_id
+                       and not ((set(re.findall(r"[a-z]+", model_id.rpartition("/")[2]))
+                                 & modalities) - requested_tokens)]
+            if matches:
+                requested = self._model_line(name)
+                def rank(model_id):
+                    line = self._model_line(model_id.rpartition("/")[2])
+                    version = line[1] if line else (0, 0)
+                    target = requested[1] if requested else (0, 0)
+                    tokens = set(re.findall(r"[a-z]+", model_id.rpartition("/")[2]))
+                    extra = tokens - requested_tokens
+                    return (version <= target, version if version <= target else (-version[0], -version[1]),
+                            not extra, -len(extra), model_id)
+                return max(matches, key=rank), True
         # family keyword fallback
         for keyword, representative in FAMILY_FALLBACK:
             if keyword in low:
                 if keyword == "gemini":
-                    return (GEMINI_FLASH if "flash" in low else GEMINI_PRO), True
-                return representative, True
+                    representative = GEMINI_FLASH if "flash" in low else GEMINI_PRO
+                if not tiers or self._tiers(representative) == tiers:
+                    return representative, True
         return AGENT_DEFAULT.get(agent or "", GLOBAL_DEFAULT), True
+
+    @staticmethod
+    def _tiers(name):
+        return frozenset(re.findall(r"(?:^|[-/])(mini|nano|flash|pro|haiku|sonnet|opus)(?=$|[-:.])", name or ""))
 
     @staticmethod
     def _same_family(candidate, norm):
@@ -343,7 +402,7 @@ class PriceBook:
             return False
         c_vendor, _, c_name = candidate.rpartition("/")
         n_vendor, _, _ = norm.rpartition("/")
-        if c_vendor != n_vendor:
+        if c_vendor != n_vendor or PriceBook._tiers(candidate) != PriceBook._tiers(norm):
             return False
         return bool(re.search(r"[a-z]", c_name.split("-")[-1])) or "." in c_name
 
@@ -399,8 +458,9 @@ class PriceBook:
         else:
             cost = (input_tokens * p_in + output_tokens * p_out + cache_read * p_cr
                     + cache_write * p_cw) / 1e6
-        if tier and input_tokens + cache_read + cache_write > tier[0]:
-            cost *= tier[1]
+        if tier:
+            cost = apply_long_prompt_tier(cost, tier, input_tokens + cache_read + cache_write,
+                                          output_tokens * p_out / 1e6)
         return cost, estimated
 
 

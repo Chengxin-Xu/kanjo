@@ -114,6 +114,16 @@ class DiskTest(unittest.TestCase):
             code = cli.main(list(argv))
         return code, out.getvalue(), err.getvalue()
 
+    def test_older_than_does_not_follow_symlinked_entry_root(self):
+        outside = os.path.join(self.tmp, "outside")
+        target = self.write(os.path.join(outside, "valuable"), "data")
+        os.makedirs(self.claude, exist_ok=True)
+        os.symlink(outside, self.shell)
+        old = time.time() - 10 * DAY
+        os.utime(target, (old, old))
+        self.clean(["claude:shell-snapshots"], older_than_days=5, yes=True)
+        self.assertTrue(os.path.exists(target))
+
     def test_sizes_counts_and_deletable_defaults(self):
         now = time.time()
         old = now - 3 * DAY
@@ -444,6 +454,95 @@ class DiskTest(unittest.TestCase):
         self.assertGreaterEqual(exported["ledger"]["orphaned"], 1)
         self.assertGreaterEqual(exported["ledger"]["sessions"], 1)
 
+    def _assistant_line(self, msg_id, output_tokens):
+        return json.dumps({
+            "type": "assistant",
+            "timestamp": "2026-10-02T19:50:00.000Z",
+            "cwd": self.tmp,
+            "sessionId": SID,
+            "uuid": "u-" + msg_id,
+            "message": {
+                "model": "claude-opus-5-5",
+                "id": msg_id,
+                "content": [],
+                "usage": {"input_tokens": 10, "output_tokens": output_tokens},
+            },
+        }) + "\n"
+
+    def _ledger_output_tokens(self):
+        ledger = Ledger(directory=self.data)
+        return sum(m.output for _key, session in ledger.orphan_sessions() for m in session.messages)
+
+    def test_usage_written_after_the_last_import_is_kept_by_clean(self):
+        path = self.write_claude()
+        from kanjo.export import scan
+        scan(self.scan_dirs(), cache=None)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(self._assistant_line("msg_disk_later", 50000))
+        self.assertEqual(self.entry(self.report(), "claude:sessions")["blocked"], [])
+        self.clean(["claude:sessions"], yes=True)
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(self._ledger_output_tokens(), 50004)
+
+    def test_session_imported_while_empty_is_reimported_before_clean(self):
+        path = self.write(os.path.join(self.projects, "slug", SID + ".jsonl"), json.dumps({
+            "type": "user", "timestamp": "2026-10-02T19:48:00.000Z", "cwd": self.tmp,
+            "sessionId": SID, "uuid": "u0", "message": {"role": "user", "content": "hi"},
+        }) + "\n")
+        from kanjo.export import scan
+        scan(self.scan_dirs(), cache=None)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(self._assistant_line("msg_disk_reply", 7))
+        self.clean(["claude:sessions"], yes=True)
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(self._ledger_output_tokens(), 7)
+
+    def test_claude_memory_is_never_moved_with_the_sessions(self):
+        log = self.write_claude()
+        memory = self.write(os.path.join(self.projects, "slug", "memory", "MEMORY.md"), "- remember\n")
+        topic = self.write(os.path.join(self.projects, "slug", "memory", "topic.md"), "notes\n")
+        from kanjo.export import scan
+        scan(self.scan_dirs(), cache=None)
+        now = time.time()
+        set_tree_mtime(self.projects, now - 40 * DAY)
+        self.assertEqual(self.entry(self.report(now), "claude:sessions")["blocked"], [])
+
+        plan = self.clean(["claude:sessions"], older_than_days=30, dry_run=True, now=now)
+        self.assertIn(log, plan["moved"])
+        self.assertNotIn(memory, plan["moved"])
+        self.assertNotIn(topic, plan["moved"])
+
+        done = self.clean(["claude:sessions"], yes=True, now=now)
+        self.assertFalse(os.path.exists(log))
+        self.assertTrue(os.path.isfile(memory))
+        self.assertTrue(os.path.isfile(topic))
+        self.assertNotIn(self.projects, done["moved"])
+
+    def test_tool_home_without_its_sessions_folder_is_not_a_sessions_entry(self):
+        subdirs = {
+            "workbuddy": "projects", "workbuddy_ai": "projects", "codebuddy": "projects",
+            "qodercli": "projects", "qodercli_cn": "projects", "kimicode": "sessions",
+            "musecode": "sessions", "prime_agent": "sessions", "omp": "sessions",
+            "qwenwork": os.path.join("logs", "sessions"), "grok_bot": "sand-client-persistence",
+            "openclaw": "agents",
+        }
+        for key, sub in subdirs.items():
+            home = os.path.join(self.tmp, "home-" + key)
+            auth = self.write(os.path.join(home, "auth.json"), "{}")
+            set_tree_mtime(home, time.time() - 40 * DAY)
+            roots = {key: home}
+            doc = disk.report(roots=roots, rescan=True)
+            ids = [e["id"] for a in doc["agents"] for e in a["entries"]]
+            self.assertEqual(ids, [], key)
+            done = disk.clean([key + ":sessions"], yes=True, roots=roots, trash_dir=self.trash)
+            self.assertEqual(done["moved"], [], key)
+            self.assertTrue(os.path.isfile(auth), key)
+            # With the folder present, only that folder is the entry.
+            os.makedirs(os.path.join(home, sub))
+            doc = disk.report(roots=roots, rescan=True)
+            paths = [e["path"] for a in doc["agents"] for e in a["entries"]]
+            self.assertEqual(paths, [os.path.join(home, sub)], key)
+
     def test_cli_table_and_json_stay_inside_the_temp_tree(self):
         path = self.write(os.path.join(self.shell, "a.txt"), "a")
         code, out, _ = self.cli("disk", "--json")
@@ -637,24 +736,117 @@ class DiskTest(unittest.TestCase):
 
     def test_partial_clean_failure_invalidates_cache(self):
         now = time.time()
-        for name in ("a.log", "b.log"):
+        paths = []
+        for name in ("a.log", "b.log", "c.log", "d.log", "e.log"):
             path = self.write(os.path.join(self.debug, name))
             os.utime(path, (now - 10 * DAY, now - 10 * DAY))
+            paths.append(path)
         self.report(now)
         relocate = disk._relocate
         calls = []
-        def fail_second(src, dest):
+        def fail_third(src, dest):
             calls.append(src)
-            if len(calls) == 2:
+            if len(calls) == 3:
                 raise OSError("move failed")
             relocate(src, dest)
-        with mock.patch.object(disk, "_relocate", side_effect=fail_second):
+        with mock.patch.object(disk, "_relocate", side_effect=fail_third):
             result = self.clean(["claude:debug"], older_than_days=5, yes=True, now=now)
-        self.assertEqual(len(calls), 2)
-        self.assertFalse(os.path.exists(calls[0]))
-        self.assertTrue(os.path.exists(calls[1]))
-        self.assertEqual(result["skipped"], [{"id": "claude:debug", "reason": "move_failed"}])
+        if os.name == "nt":
+            self.assertEqual(len(calls), len(paths))
+            moved_ok = calls[:2] + calls[3:]
+            self.assertTrue(os.path.exists(calls[2]))
+        else:
+            self.assertEqual(len(calls), 3)
+            moved_ok = calls[:2]
+            left = set(map(disk._norm, paths)) - set(moved_ok)
+            file_skips = [row for row in result["skipped"] if row["id"] in left]
+            self.assertEqual({row["id"] for row in file_skips}, left)
+            self.assertTrue(all(row["reason"] == "move_failed" for row in file_skips))
+            for path in left:
+                self.assertTrue(os.path.exists(path))
+        self.assertEqual(set(result["moved"]), set(moved_ok))
+        self.assertGreater(result["freed_bytes"], 0)
+        for path in moved_ok:
+            self.assertFalse(os.path.exists(path))
+        self.assertEqual(result["skipped"][-1], {"id": "claude:debug", "reason": "move_failed"})
         self.assertFalse(os.path.exists(disk_cache.cache_path()))
+
+    def test_idle_scratch_blocked_when_process_probe_unknown(self):
+        path = self.write(os.path.join(self.scratch, "p", "s", "scratchpad", "f.txt"), "f")
+        set_tree_mtime(self.scratch, time.time() - 3 * DAY)
+        with mock.patch.object(disk, "_path_in_use", return_value=None):
+            entry = self.entry(self.report(), "claude:scratch:p/s")
+        self.assertIn("active", entry["blocked"])
+        self.assertTrue(os.path.exists(path))
+
+    @unittest.skipIf(os.name == "nt", "Windows has no lsof process probe")
+    def test_scratch_clean_uses_in_use_probe(self):
+        self.write(os.path.join(self.scratch, "p", "s", "scratchpad", "f.txt"), "f")
+        set_tree_mtime(self.scratch, time.time() - 3 * DAY)
+        self.report()
+        busy = os.path.join(self.scratch, "p", "s")
+        with mock.patch.object(disk, "_run_path_probe", return_value=[busy]):
+            result = self.clean(["claude:scratch:p/s"], yes=True)
+        self.assertEqual(result["moved"], [])
+        self.assertEqual(result["skipped"], [{"id": "claude:scratch:p/s", "reason": "active"}])
+
+    @unittest.skipIf(os.name == "nt", "Windows has no lsof process probe")
+    def test_scratch_clean_skips_when_probe_unknown(self):
+        self.write(os.path.join(self.scratch, "loose.log"), "l")
+        set_tree_mtime(self.scratch, time.time() - 3 * DAY)
+        self.report()
+        with mock.patch.object(disk, "_run_path_probe", return_value=None):
+            result = self.clean(["claude:scratch"], yes=True)
+        self.assertEqual(result["moved"], [])
+        self.assertIn({"id": "claude:scratch", "reason": "active"}, result["skipped"])
+
+    @unittest.skipIf(os.name == "nt", "Windows has no lsof process probe")
+    def test_scratch_in_use_from_one_lsof_probe(self):
+        s1 = os.path.join(self.scratch, "proj", "sess1")
+        s2 = os.path.join(self.scratch, "proj", "sess2")
+        s3 = os.path.join(self.scratch, "proj", "sess3")
+        self.write(os.path.join(s1, "scratchpad", "cwd.log"), "c")
+        open_file = self.write(os.path.join(s2, "scratchpad", "keep.log"), "k")
+        self.write(os.path.join(s3, "scratchpad", "idle.log"), "i")
+        set_tree_mtime(self.scratch, time.time() - 3 * DAY)
+        lsof_out = b"\n".join([
+            b"p99991", b"fcwd", ("n" + os.path.realpath(s1)).encode(),
+            b"p99992", b"f5", ("n" + open_file).encode(),
+        ]) + b"\n"
+
+        class FakeProc:
+            def communicate(self, timeout=None):
+                return lsof_out, b""
+
+            def kill(self):
+                pass
+
+        popen_calls = []
+
+        def fake_popen(args, **kwargs):
+            popen_calls.append(args)
+            return FakeProc()
+
+        with mock.patch.object(disk, "_lsof_bin", return_value="/usr/sbin/lsof"), \
+                mock.patch.object(disk.subprocess, "Popen", side_effect=fake_popen):
+            doc = self.report()
+        self.assertEqual(len(popen_calls), 1)
+        self.assertIn("active", self.entry(doc, "claude:scratch:proj/sess1")["blocked"])
+        self.assertIn("active", self.entry(doc, "claude:scratch:proj/sess2")["blocked"])
+        self.assertEqual(self.entry(doc, "claude:scratch:proj/sess3")["blocked"], [])
+
+        popen_calls.clear()
+        with mock.patch.object(disk, "_lsof_bin", return_value="/usr/sbin/lsof"), \
+                mock.patch.object(disk.subprocess, "Popen", side_effect=fake_popen):
+            result = self.clean(
+                ["claude:scratch:proj/sess1", "claude:scratch:proj/sess2", "claude:scratch:proj/sess3"],
+                yes=True,
+            )
+        # One lsof for the rescan report, one for the clean-time scratch recheck.
+        self.assertEqual(len(popen_calls), 2)
+        self.assertEqual(result["moved"], [s3])
+        skipped_ids = {row["id"] for row in result["skipped"]}
+        self.assertEqual(skipped_ids, {"claude:scratch:proj/sess1", "claude:scratch:proj/sess2"})
 
     def test_doctor_prints_disk_cache_path_and_age(self):
         self.report()
@@ -755,6 +947,94 @@ def _session_ids(doc):
 
 
 ACTIVE_INSIDE = 23 * 3600
+
+
+class DiskRootIsolationTest(unittest.TestCase):
+    """``KANJO_DATA_DIR`` must not point scratch or the Claude app cache at the real home."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kanjo-disk-roots-")
+        self.data = os.path.join(self.tmp, "data")
+        self.scratch = os.path.join(self.tmp, "scratch")
+        self.app = os.path.join(self.tmp, "ClaudeApp")
+        os.makedirs(self.data)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_data_dir_hides_real_scratch_and_claude_app(self):
+        with mock.patch.dict(os.environ, {"KANJO_DATA_DIR": self.data}, clear=True):
+            roots = disk.default_roots()
+        self.assertIsNone(roots["scratch"])
+        self.assertIsNone(roots["claude_app"])
+
+    def test_explicit_scratch_and_claude_app_still_win(self):
+        env = {
+            "KANJO_DATA_DIR": self.data,
+            "KANJO_SCRATCH_DIR": self.scratch,
+            "KANJO_CLAUDE_APP_CACHE": self.app,
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            roots = disk.default_roots()
+        self.assertEqual(roots["scratch"], self.scratch)
+        self.assertEqual(roots["claude_app"], self.app)
+
+    def test_unisolated_defaults_are_names_only(self):
+        seen = []
+        real_isdir = os.path.isdir
+
+        def tracking(path):
+            seen.append(os.path.abspath(os.fspath(path)))
+            return real_isdir(path)
+
+        platform_env = {key: os.environ[key] for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP")
+                        if key in os.environ}
+        with mock.patch.dict(os.environ, platform_env, clear=True), mock.patch("os.path.isdir", tracking):
+            roots = disk.default_roots()
+            home = os.path.abspath(os.path.expanduser("~"))
+            self.assertEqual(roots["scratch"], disk._default_scratch())
+            self.assertEqual(roots["claude_app"], disk.winsupport.app_support_dir("Claude"))
+        for path in seen:
+            self.assertFalse(path == home or path.startswith(home + os.sep), path)
+
+
+
+class LsofNonAsciiTest(unittest.TestCase):
+    """lsof escapes non-ASCII bytes as \\xNN in the C locale; the probe must still match."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kanjo-lsof-")
+        self.dir = os.path.join(self.tmp, "\u9879\u76ee wt")
+        os.makedirs(self.dir)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_escaped_name_counts_as_in_use(self):
+        raw = os.path.realpath(self.dir).encode("utf-8")
+        escaped = b"".join(b"\\x%02x" % c if c >= 0x80 else bytes([c]) for c in raw)
+
+        class FakeProc:
+            def communicate(self, timeout=None):
+                return b"p1\nR1\nfcwd\nn" + escaped + b"\n", b""
+
+        paths = disk._finish_cwd_probe(FakeProc())
+        with mock.patch.object(disk, "_lsof_bin", return_value="/usr/sbin/lsof"), \
+             mock.patch.object(disk.winsupport, "is_windows", return_value=False):
+            self.assertTrue(disk._path_in_use(self.dir, paths))
+
+    def test_probe_runs_lsof_in_a_utf8_locale(self):
+        seen = {}
+
+        def fake_popen(argv, **kwargs):
+            seen["env"] = kwargs.get("env")
+            raise OSError("no lsof here")
+
+        with mock.patch.object(disk.winsupport, "is_windows", return_value=False), \
+             mock.patch.object(disk.shutil, "which", return_value="/usr/sbin/lsof"), \
+             mock.patch.object(disk.subprocess, "Popen", side_effect=fake_popen):
+            self.assertIsNone(disk._start_cwd_probe())
+        self.assertIn("UTF-8", (seen["env"] or {}).get("LC_ALL", ""))
 
 
 if __name__ == "__main__":

@@ -1,9 +1,13 @@
 import KanjoCore
 import SwiftUI
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
 
 struct RootView: View {
     var store: SnapshotStore
     @AppStorage(SettingsKeys.appLanguage, store: AppDefaults.store) private var language = AppLanguage.system.rawValue
+    @State private var navigationResetID = UUID()
 
     var body: some View {
         NavigationStack {
@@ -18,8 +22,25 @@ struct RootView: View {
                     }
                 }
         }
-        .id(language)
+        .id("\(language)-\(navigationResetID)")
         .task { await store.load() }
+        .onChange(of: language) { _, newValue in
+            WidgetSnapshotCache.syncLanguagePreference(newValue)
+            #if canImport(WidgetKit)
+            WidgetCenter.shared.reloadAllTimelines()
+            #endif
+        }
+        .onOpenURL { url in
+            handleOpenURL(url)
+        }
+    }
+
+    private func handleOpenURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "kanjo" else { return }
+        let host = url.host?.lowercased() ?? ""
+        let path = url.path.lowercased()
+        guard host == "overview" || path == "/overview" || host.isEmpty else { return }
+        navigationResetID = UUID()
     }
 
     @ViewBuilder
@@ -40,9 +61,9 @@ struct RootView: View {
                         .padding(.top, 24)
 
                     VStack(spacing: 8) {
-                        Text(L10n.tr("ios.empty.title"))
+                        Text(L10n.tr(store.iCloudSignedOut ? "ios.empty.signed_out.title" : "ios.empty.title"))
                             .font(.title2.weight(.bold))
-                        Text(L10n.tr("ios.empty.body"))
+                        Text(L10n.tr(store.iCloudSignedOut ? "ios.empty.signed_out.body" : "ios.empty.body"))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -73,6 +94,17 @@ struct RootView: View {
                     .padding(.horizontal, 20)
 
                     VStack(spacing: 12) {
+                        if store.iCloudSignedOut, let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                            Link(destination: settingsURL) {
+                                Text(L10n.tr("ios.empty.signed_out.open_settings"))
+                                    .font(.body.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 14)
+                                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+
                         Button {
                             Task { await store.load() }
                         } label: {

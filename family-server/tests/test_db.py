@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import os
 import tempfile
+import threading
 import unittest
 
 from family_server import db
@@ -278,6 +279,18 @@ class TestDatabaseAndPrune(unittest.TestCase):
             self.assertEqual(removed, 2)
             self.assertEqual(len(db.get_member_latest_reports_by_device(conn, m1)), 1)
 
+    def test_latest_device_ties_and_out_of_order_inserts(self):
+        with db.get_connection(self.db_path) as conn:
+            _, member = db.add_member(conn, "Alice")
+            _, other = db.add_member(conn, "Bob")
+            db.insert_report(conn, member, "x", '{"v":1}', received_at="2026-01-02", device_id="")
+            winner = db.insert_report(conn, member, "x", '{"v":2}', received_at="2026-01-02", device_id="")
+            db.insert_report(conn, member, "x", '{"v":3}', received_at="2026-01-01", device_id="")
+            tagged = db.insert_report(conn, member, "x", '{"v":4}', received_at="2026-01-02", device_id="device")
+            db.insert_report(conn, other, "x", '{"v":5}', received_at="2026-01-03", device_id="device")
+            self.assertEqual([r["id"] for r in db.get_member_latest_reports_by_device(conn, member)],
+                             [tagged, winner])
+
     def test_token_rotation_rejects_old_token(self):
         with db.get_connection(self.db_path) as conn:
             old_token, m_id = db.add_member(conn, "Alice")
@@ -299,6 +312,25 @@ class TestDatabaseAndPrune(unittest.TestCase):
             self.assertIsNone(db.get_member_by_token(conn, old_token))
             self.assertEqual(db.get_member_by_token(conn, new_token)["id"], m_id)
             self.assertEqual(len(db.list_member_tokens(conn, "Alice")), 2)
+
+    def test_latest_device_reports_batches_members_and_preserves_ties(self):
+        with db.get_connection(self.db_path) as conn:
+            _, active = db.add_member(conn, "Active")
+            _, empty = db.add_member(conn, "Empty")
+            day = "2026-11-01T10:00:00Z"
+            db.insert_report(conn, active, day, '{"old":1}', received_at=day)
+            legacy = db.insert_report(conn, active, day, '{"new":1}', received_at=day)
+            tagged = db.insert_report(conn, active, day, '{}', received_at=day, device_id="desktop")
+            statements = []
+            conn.set_trace_callback(statements.append)
+            try:
+                records = db.get_all_latest_device_reports(conn)
+            finally:
+                conn.set_trace_callback(None)
+            self.assertEqual(len(statements), 2)
+            self.assertEqual([item["member"]["id"] for item in records], [active, empty])
+            self.assertEqual([row["id"] for row in records[0]["reports"]], [tagged, legacy])
+            self.assertEqual(records[1]["reports"], [])
 
     def test_merge_members_and_legacy_retagging(self):
         with db.get_connection(self.db_path) as conn:
@@ -348,6 +380,69 @@ class TestDatabaseAndPrune(unittest.TestCase):
             self.assertEqual(db.get_member_by_token(conn, tok_win)["id"], id_mac)
             self.assertEqual(len(db.list_member_tokens(conn, "Windows VM")), 0)
             self.assertEqual(len(db.list_member_tokens(conn, "Payton Mac")), 2)
+
+    def test_revoking_merged_member_revokes_its_moved_tokens(self):
+        with db.get_connection(self.db_path) as conn:
+            w_token, w_id = db.add_member(conn, "Windows VM")
+            w_rotated = db.rotate_member_token(conn, w_id)
+            p_token, p_id = db.add_member(conn, "Payton Mac")
+            db.merge_members(conn, w_id, p_id)
+            self.assertEqual(db.get_member_by_token(conn, w_rotated)["name"], "Payton Mac")
+
+            self.assertTrue(db.revoke_member(conn, "Windows VM"))
+            self.assertIsNone(db.get_member_by_token(conn, w_rotated))
+            self.assertIsNone(db.get_member_by_token(conn, w_token))
+            self.assertEqual(db.get_member_by_token(conn, p_token)["name"], "Payton Mac")
+            # Second revoke has nothing left to do.
+            self.assertFalse(db.revoke_member(conn, "Windows VM"))
+
+    def test_revoking_merged_member_after_migration_uses_original_token(self):
+        import sqlite3
+
+        with db.get_connection(self.db_path) as conn:
+            w_token, w_id = db.add_member(conn, "Windows VM")
+            p_token, p_id = db.add_member(conn, "Payton Mac")
+            db.merge_members(conn, w_id, p_id)
+        # Simulate a database merged before token origins were recorded.
+        with sqlite3.connect(self.db_path) as raw:
+            raw.execute("UPDATE member_tokens SET origin_member_id = NULL")
+        db.init_db(self.db_path)
+        with db.get_connection(self.db_path) as conn:
+            self.assertTrue(db.revoke_member(conn, "Windows VM"))
+            self.assertIsNone(db.get_member_by_token(conn, w_token))
+            self.assertEqual(db.get_member_by_token(conn, p_token)["name"], "Payton Mac")
+
+    def test_merge_waits_for_concurrent_revocation(self):
+        with db.get_connection(self.db_path) as conn:
+            _, source = db.add_member(conn, "Source")
+            _, target = db.add_member(conn, "Target")
+        started, checked = threading.Event(), threading.Event()
+        result = []
+
+        def merge():
+            with db.get_connection(self.db_path) as conn:
+                conn.set_trace_callback(lambda sql: checked.set() if sql.startswith("SELECT id, name, revoked_at, merged_into") else None)
+                started.set()
+                try:
+                    db.merge_members(conn, source, target)
+                    result.append("merged")
+                except ValueError as exc:
+                    result.append(str(exc))
+
+        with db.get_connection(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE members SET revoked_at = 'now' WHERE id = ?", (target,))
+            thread = threading.Thread(target=merge)
+            thread.start()
+            self.assertTrue(started.wait(2))
+            checked.wait(0.5)
+            conn.commit()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(result), 1)
+        self.assertIn("already revoked", result[0])
+        with db.get_connection(self.db_path) as conn:
+            self.assertIsNone(conn.execute("SELECT merged_into FROM members WHERE id = ?", (source,)).fetchone()[0])
 
     def test_merge_members_refusal_cases(self):
         with db.get_connection(self.db_path) as conn:

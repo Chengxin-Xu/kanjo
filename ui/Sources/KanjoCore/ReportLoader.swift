@@ -2,6 +2,7 @@ import Foundation
 
 public struct ReportLoadState: Equatable {
     public var report: UsageReport?
+    public var reportRevision: Int
     public var isStaleReport: Bool
     public var staleReportGeneratedAt: String?
     public var error: String?
@@ -12,6 +13,7 @@ public struct ReportLoadState: Equatable {
 
     public init(
         report: UsageReport? = nil,
+        reportRevision: Int = 0,
         isStaleReport: Bool = false,
         staleReportGeneratedAt: String? = nil,
         error: String? = nil,
@@ -21,6 +23,7 @@ public struct ReportLoadState: Equatable {
         sourceDescription: String = ""
     ) {
         self.report = report
+        self.reportRevision = reportRevision
         self.isStaleReport = isStaleReport
         self.staleReportGeneratedAt = staleReportGeneratedAt
         self.error = error
@@ -118,6 +121,8 @@ public final class ReportLoader {
         }
         state = starting
         
+        // 被取代的旧刷新结果反正会被丢弃：取消它，让 CLI 数据源终止仍在跑的 `kanjo export`。
+        refreshTask?.cancel()
         refreshTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -135,6 +140,7 @@ public final class ReportLoader {
                 self.hasFinishedLiveRefresh = true
                 var updated = self.state
                 updated.report = loaded
+                updated.reportRevision += 1
                 updated.isStaleReport = false
                 updated.staleReportGeneratedAt = nil
                 updated.error = nil
@@ -150,7 +156,7 @@ public final class ReportLoader {
                     await self.onCLIFailure()
                 }
                 guard gen == self.generation else { return }
-                self.hasFinishedLiveRefresh = true
+                // 失败不算「已拿到实时报告」：启动缓存晚到时仍要显示（标为过期，错误横幅保留）。
                 var updated = self.state
                 updated.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 if !quiet {
@@ -178,6 +184,7 @@ public final class ReportLoader {
               !hasFinishedLiveRefresh else { return }
         var updated = state
         updated.report = cached
+        updated.reportRevision += 1
         updated.isStaleReport = true
         updated.staleReportGeneratedAt = cached.generatedAt
         state = updated

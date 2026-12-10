@@ -13,6 +13,8 @@
 "common.show_all" = "Show all %d %@";
 "common.unknown" = "(unknown)";
 "common.cost_note_default" = "API-equivalent cost estimated from public API prices. Not actual subscription spend.";
+"common.credits" = "Credits";
+"common.credits_help" = "Credits consumed by credit-billed agents (Qoder, WorkBuddy, Trae). Not included in the cost.";
 
 /* TimeRange */
 "timerange.all.short" = "All";
@@ -128,6 +130,8 @@
 "settings.subscriptions.price" = "Monthly price";
 "settings.subscriptions_note" = "Apply saves the renewal day through the CLI; Reset restores detection. Agents without a subscription are left out of the Billing cycle range.";
 "settings.renews_on_day" = "Renews on day %d";
+"settings.renews_on_detected_day" = "Renews around day %d (from subscription date)";
+"settings.set_manual_renewal_day" = "Set day (1–28)…";
 "settings.renews_day_help" = "Day of the month (1–28)";
 "settings.renews_day_disabled_help" = "Editing needs the CLI data source";
 "settings.open_billing_page" = "Open billing page";
@@ -270,6 +274,7 @@
 "overview.count.session.plural" = "%d sessions";
 "overview.tokens_count" = "%@ tokens";
 "overview.this_week_tokens" = "This week: %@ tokens";
+"overview.credits_count" = "%@ credits";
 "overview.help.no_usage_range" = "No usage in this range.";
 "overview.help.cache_reads" = "%@ of the tokens are cache reads.";
 "overview.help.daily_summed" = "Cost and tokens summed from daily data; sessions counted by start time.";
@@ -362,6 +367,7 @@
 "project.section.by_model" = "By model";
 "project.model" = "Model";
 "project.cost" = "Cost";
+"project.credits" = "Credits";
 "project.estimated" = "est.";
 "project.estimated_help" = "Price unknown for this model; estimated from the most expensive tier of its family.";
 "project.section.by_day" = "By day";
@@ -462,9 +468,15 @@
 "disk.block.not_merged" = "not merged";
 "disk.block.worktree_remove_failed" = "git refused";
 "disk.block.nothing_to_move" = "nothing to move";
+"disk.block.move_failed" = "could not move";
+"disk.block.changed" = "changed since preview";
+"disk.block.refused" = "refused";
 "disk.block.explanation.not_merged" = "The branch is not merged into the default branch yet, so merged-worktree cleanup leaves it alone.";
 "disk.block.explanation.worktree_remove_failed" = "git worktree remove refused this worktree (for example it is locked or has changes). The folder was left as it is.";
 "disk.block.explanation.nothing_to_move" = "Nothing is here besides the entries listed on their own.";
+"disk.block.explanation.move_failed" = "The file or folder could not be moved (for example it is in use). Anything already moved stays in Trash; the rest was left as it is.";
+"disk.block.explanation.changed" = "This path no longer matches the dry-run preview, so the confirm step skipped it.";
+"disk.block.explanation.refused" = "Kanjo never cleans this path: it is a protected folder (such as your home folder or a system folder) or a link that points somewhere else.";
 
 /* Session */
 "session.untitled" = "(untitled)";
@@ -517,14 +529,19 @@
 "ios.updated_device" = "Updated %@ · %@";
 "ios.empty.title" = "No snapshot yet";
 "ios.empty.body" = "Turn on iCloud sync in Kanjo on your Mac to see your AI usage here.";
+"ios.empty.signed_out.title" = "iCloud isn’t available on this iPhone";
+"ios.empty.signed_out.body" = "Kanjo reads your usage from iCloud. In Settings → Apple Account, sign in (or re-enter your password if asked) with the same Apple ID as your Mac, then tap Retry.";
+"ios.empty.signed_out.open_settings" = "Open Settings";
 "ios.empty.account" = "This iPhone’s iCloud account code is %@. If Kanjo settings on your Mac show a different code, the two devices use different Apple IDs.";
 "ios.error.title" = "Couldn't load the snapshot";
 "ios.error.missing_payload" = "The snapshot record has no payload.";
 "ios.loading" = "Loading…";
+"ios.all_projects" = "All projects";
 "ios.all_models" = "All models";
 "ios.quota_used" = "%@ used";
 "ios.quota_no_data" = "No quota data";
 "ios.projects" = "Projects";
+"ios.agents" = "Agents";
 "ios.language" = "Language";
 "ios.empty.try_sample" = "Preview Sample Data";
 "ios.sample.banner" = "Sample data · Turn on iCloud sync on your Mac for your own usage";
@@ -533,6 +550,37 @@
 "ios.empty.step1" = "Install Kanjo on your Mac (free & open-source on GitHub)";
 "ios.empty.step2" = "Open Kanjo Settings → General and turn on iCloud sync";
 "ios.empty.step3" = "Make sure both devices are signed in to the same Apple ID";
+
+/* iOS widgets */
+"ios.widget.today.name" = "Today";
+"ios.widget.today.desc" = "Today's cost, change vs yesterday, and recent daily heat strip.";
+"ios.widget.quota.name" = "Quota";
+"ios.widget.quota.desc" = "5-hour and weekly quota usage with the reset time.";
+"ios.widget.quota_ring.name" = "Quota Ring";
+"ios.widget.quota_ring.desc" = "Weekly quota usage percentage at a glance.";
+"ios.widget.today_quota.name" = "Today + 5h";
+"ios.widget.today_quota.desc" = "Today's cost and 5-hour quota with the reset time.";
+"ios.widget.inline.name" = "Today Inline";
+"ios.widget.inline.desc" = "Today's cost above the lock screen clock.";
+"ios.widget.usage.name" = "Usage";
+"ios.widget.usage.desc" = "Today’s cost, tokens and credits, with quota for up to three agents.";
+"ios.widget.today_title" = "Today";
+"ios.widget.inline_today" = "Today %@";
+"ios.widget.vs_yesterday" = "%@ vs yesterday";
+"ios.widget.updated_at" = "Updated %@";
+"ios.widget.hours_ago" = "%dh ago";
+"ios.widget.days_ago" = "%dd ago";
+"ios.widget.setup_sync" = "Open Kanjo to set up sync";
+"ios.widget.quota_reset" = "Reset";
+"ios.widget.sample" = "Sample";
+"ios.widget.no_quota" = "No quota data";
+"ios.widget.five_hour_short" = "5h";
+"ios.widget.weekly_short" = "7d";
+"ios.widget.resets_at" = "Resets %@";
+"ios.widget.seven_day_total" = "7-day total";
+"ios.widget.daily_average" = "Daily avg";
+"ios.widget.intent.agent" = "Agent";
+"ios.widget.intent.auto" = "Automatic (Freshest)";
 
 /* Antigravity account management */
 "overview.agy.title_quota_week" = "Antigravity accounts · this quota week (since %@)";

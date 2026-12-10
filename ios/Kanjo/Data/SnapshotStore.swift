@@ -3,6 +3,9 @@ import Foundation
 import KanjoCore
 import Observation
 import os
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
 
 @MainActor
 @Observable
@@ -18,6 +21,9 @@ final class SnapshotStore {
     private(set) var deviceName: String?
     private(set) var accountCode: String?
     private(set) var isSampleMode: Bool = false
+    /// 没有快照的原因是这台 iPhone 没登录 iCloud，空状态据此给出专门提示。
+    private(set) var iCloudSignedOut = false
+    private(set) var refreshFailed = false
     private let source: SnapshotSource
 
     init(source: SnapshotSource? = nil) {
@@ -34,12 +40,17 @@ final class SnapshotStore {
 
     func loadSample() async {
         isSampleMode = true
+        if WidgetSnapshotCache.setSampleMode(true) {
+            Self.reloadWidgets()
+        }
+        refreshFailed = false
         state = .loading
         do {
             let sampleSource = BundledSampleSnapshotSource()
             if let report = try await sampleSource.load() {
                 deviceName = "Sample Mac"
                 accountCode = nil
+                iCloudSignedOut = false
                 state = .loaded(report)
                 SyncLog.sync.info("sample snapshot loaded")
             } else {
@@ -57,6 +68,9 @@ final class SnapshotStore {
 
     func load() async {
         isSampleMode = false
+        if WidgetSnapshotCache.setSampleMode(false) {
+            Self.reloadWidgets()
+        }
         SyncLog.sync.info("load started: source \(String(describing: type(of: self.source)), privacy: .public)")
         await load(preserveState: false)
     }
@@ -75,14 +89,35 @@ final class SnapshotStore {
         }
         if !preserveState {
             state = .loading
+            refreshFailed = false
         }
         do {
             let report = try await source.load()
+            if preserveState, case .loaded(let previous) = state {
+                guard let report else {
+                    refreshFailed = true
+                    return
+                }
+                if let previousDate = ReportDates.parseTimestamp(previous.generatedAt),
+                   let newDate = ReportDates.parseTimestamp(report.generatedAt),
+                   newDate < previousDate {
+                    refreshFailed = true
+                    return
+                }
+            }
+            refreshFailed = false
             deviceName = source.lastDeviceName
             accountCode = source.lastAccountCode
+            iCloudSignedOut = report == nil && source.lastICloudSignedOut
             if let report {
                 state = .loaded(report)
                 SyncLog.sync.info("load finished: snapshot decoded")
+                if !isSampleMode && !(source is BundledSampleSnapshotSource) {
+                    let changed = try? WidgetSnapshotCache.writeIfChanged(report: report, deviceName: deviceName)
+                    if changed == true {
+                        Self.reloadWidgets()
+                    }
+                }
             } else {
                 state = .empty
                 SyncLog.sync.info("load finished: no snapshot, showing empty state")
@@ -93,7 +128,17 @@ final class SnapshotStore {
             } else {
                 SyncLog.sync.error("load failed: \(String(describing: type(of: error)), privacy: .public), description \(error.localizedDescription, privacy: .private)")
             }
-            state = .failed(error.localizedDescription)
+            if preserveState, case .loaded = state {
+                refreshFailed = true
+            } else {
+                state = .failed(error.localizedDescription)
+            }
         }
+    }
+
+    private static func reloadWidgets() {
+        #if canImport(WidgetKit)
+        WidgetCenter.shared.reloadAllTimelines()
+        #endif
     }
 }

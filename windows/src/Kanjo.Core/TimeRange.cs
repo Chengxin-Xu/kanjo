@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+
 namespace Kanjo.Core;
 
 /// <summary>时间范围（CONTRACT.md 6.1）：纯函数，不依赖 UI。</summary>
@@ -83,6 +86,9 @@ public sealed record RangeSpec(
     DateTimeOffset? End,
     IReadOnlyDictionary<string, DateTimeOffset> AgentStarts)
 {
+    // A report repeats the same local dates across projects and sessions. Keep the
+    // timezone conversion scoped to this range, without retaining old reports.
+    private static readonly ConditionalWeakTable<RangeSpec, ConcurrentDictionary<string, (DateTimeOffset Start, DateTimeOffset End)?>> DayRanges = new();
     public bool IsAll => Range == TimeRange.All;
 
     /// <summary>某 agent 的有效区间；null = 该 agent 在此范围下不计入。</summary>
@@ -102,6 +108,9 @@ public sealed record RangeSpec(
         if (w.End is { } e && dayStart >= e) return false;
         return true;
     }
+
+    public bool Includes(ModelDayCost row) =>
+        IsAll || (DayRange(row.Day) is { } day && IncludesDay(day.Start, day.End, row.Usage.Agent));
 
     /// <summary>时刻落在该 agent 的区间内。</summary>
     public bool Includes(DateTimeOffset instant, string agent)
@@ -126,11 +135,6 @@ public sealed record RangeSpec(
                     if (d.Cost > 0 || d.Tokens > 0) return true;
                 }
             }
-            foreach (var d in byDay)
-            {
-                if (DayRange(d.Day) is not { } range) continue;
-                if (IncludesDay(range.Start, range.End, session.Agent)) return true;
-            }
             return false;
         }
         var s = session.StartedDate ?? session.EndedDate;
@@ -138,7 +142,8 @@ public sealed record RangeSpec(
         if (s is null || e is null) return false;
         var sessionStart = s.Value <= e.Value ? s.Value : e.Value;
         var sessionEnd = s.Value <= e.Value ? e.Value : s.Value;
-        if (w.Start is { } start && sessionEnd < start) return false;
+        if (w.Start is { } start &&
+            (sessionEnd < start || (sessionEnd == start && sessionStart < sessionEnd))) return false;
         if (w.End is { } end && sessionStart >= end) return false;
         return true;
     }
@@ -187,6 +192,11 @@ public sealed record RangeSpec(
     /// <summary>"YYYY-MM-DD" → 该时区的 [零点, 次日零点)。</summary>
     public (DateTimeOffset Start, DateTimeOffset End)? DayRange(string day)
     {
+        return DayRanges.GetValue(this, _ => new(StringComparer.Ordinal)).GetOrAdd(day, CalculateDayRange);
+    }
+
+    private (DateTimeOffset Start, DateTimeOffset End)? CalculateDayRange(string day)
+    {
         var d = ReportDates.ParseDay(day);
         if (d is null) return null;
         var tz = Timezone;
@@ -201,7 +211,7 @@ public sealed record FilteredProject(
     Project Project,
     double Cost,
     long Tokens,
-    int Sessions,
+    long Sessions,
     RoList<AgentCost> ByAgent,
     RoList<DayCost> ByDay,
     RoList<Session> SessionsDetail,
@@ -236,10 +246,11 @@ public sealed record FilteredProject(
 public sealed record FilteredBucket(
     double Cost,
     long Tokens,
-    int Sessions,
+    long Sessions,
     RoList<Session> SessionsDetail,
     string? FirstActive,
-    string? LastActive);
+    string? LastActive,
+    RoList<ModelDayCost>? ByModelByDay = null);
 
 public sealed record FilteredReport(
     RangeSpec Spec,
@@ -248,7 +259,7 @@ public sealed record FilteredReport(
     FilteredBucket Excluded,
     double Cost,
     long Tokens,
-    int Sessions,
+    long Sessions,
     string? FirstActive,
     string? LastActive)
 {
@@ -454,7 +465,7 @@ public static class RangeEngine
 
         var agentCost = new Dictionary<string, double>(StringComparer.Ordinal);
         var agentTokens = new Dictionary<string, long>(StringComparer.Ordinal);
-        var agentSessions = new Dictionary<string, int>(StringComparer.Ordinal);
+        var agentSessions = new Dictionary<string, long>(StringComparer.Ordinal);
         var days = new List<DayCost>();
 
         foreach (var d in p.ByDay)
@@ -515,25 +526,44 @@ public static class RangeEngine
     {
         if (spec.IsAll)
         {
-            return new FilteredBucket(b.Cost, b.Tokens.Total, b.Sessions, b.SessionsDetail, b.FirstActive, b.LastActive);
+            return new FilteredBucket(b.Cost, b.Tokens.Total, b.Sessions, b.SessionsDetail, b.FirstActive, b.LastActive, b.ByModelByDay);
         }
         var ss = b.SessionsDetail.Where(spec.Includes).ToList();
-        var days = ss.SelectMany(s => new[] { s.StartedDate, s.EndedDate })
+        // 会话起止夹到该 agent 的区间内，否则跨范围起点的会话会把日期跨度带到范围之外。
+        var days = ss.SelectMany(s =>
+            {
+                var w = spec.Window(s.Agent);
+                DateTimeOffset? start = s.StartedDate is { } d0 && w?.Start is { } ws && ws > d0 ? ws : s.StartedDate;
+                DateTimeOffset? end = s.EndedDate is { } d1 && w?.End is { } we && we.AddSeconds(-1) < d1 ? we.AddSeconds(-1) : s.EndedDate;
+                return new[] { start, end };
+            })
             .Where(d => d is not null)
             .Select(d => Time.DayString(spec.Timezone, d!.Value))
             .ToList();
         double totalCost = 0;
         long totalTokens = 0;
-        foreach (var s in ss)
+        if (b.ByModelByDay is { } rows)
         {
-            var (c, t) = spec.InRangeCostAndTokens(s);
-            totalCost += c;
-            totalTokens += t;
+            foreach (var row in rows.Where(spec.Includes))
+            {
+                totalCost += row.Usage.Cost;
+                totalTokens += row.Usage.Tokens.Total;
+            }
+        }
+        else
+        {
+            foreach (var s in ss)
+            {
+                var (cost, tokens) = spec.InRangeCostAndTokens(s);
+                totalCost += cost;
+                totalTokens += tokens;
+            }
         }
         return new FilteredBucket(
             totalCost, totalTokens, ss.Count, ss,
             days.Count == 0 ? null : days.Min(StringComparer.Ordinal),
-            days.Count == 0 ? null : days.Max(StringComparer.Ordinal));
+            days.Count == 0 ? null : days.Max(StringComparer.Ordinal),
+            b.ByModelByDay);
     }
 
     /// <summary>时刻 → 该时区下的 "YYYY-MM-DD"。</summary>

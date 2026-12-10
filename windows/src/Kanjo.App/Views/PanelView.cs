@@ -1,14 +1,16 @@
+using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Threading;
 using Kanjo.Core;
 
 namespace Kanjo.App.Views;
 
 /// <summary>
 /// 面板外壳：360×620，圆角、无标题栏。内容区按路由切换，顶部可能有一条警告 / 错误横幅，
-/// 底部一条玻璃条：刷新按钮 + 「Updated HH:MM」+ 右侧磁盘 / 设置 / 退出。
+/// 底部一条玻璃条：刷新按钮 + 「Updated HH:MM」+ 右侧分享图 / 磁盘 / 设置 / 退出。
 /// </summary>
 public sealed class PanelView : Grid
 {
@@ -20,11 +22,18 @@ public sealed class PanelView : Grid
     // 底栏里的两个控件随外观重建（图标的取色是构造时的），所以不是 readonly。
     private Clickable _refreshButton = null!;
     private TextBlock _statusText = null!;
+    private Clickable? _shareButton;
+    private Panel? _shareGlyphs;
+    private DispatcherTimer? _shareTimer;
+    private int _shareEpoch;
     private readonly StackPanel _banners;
     private readonly HoverLayer _hover = new();
     private Border? _footer;
 
     public AppRoute Route { get; private set; }
+
+    /// <summary>当前内容页实例（测试用来确认数据刷新没有把整页换掉）。</summary>
+    public object? CurrentPage => _page;
 
     /// <summary>截图模式：内容不滚动、按整页高度展开。</summary>
     public bool SnapshotMode { get; }
@@ -68,7 +77,9 @@ public sealed class PanelView : Grid
         // 所以这里把整块面板重建一次，而不是指望它们自己跟着变。
         // 弱引用订阅：面板会被丢弃重建，静态事件不能让旧面板活着。
         Appearance.Watch(this, p => p.OnAppearanceChanged());
-        DetachedFromVisualTree += (_, _) => Appearance.Unwatch(this);
+        // 磁盘扫描只改底栏，不走 Changed，否则总览 / 设置会被整页拆掉。
+        _services.Disk.Changed += OnDiskChanged;
+        DetachedFromVisualTree += (_, _) => Detach();
         Rebuild();
         _services.Changed += OnChanged;
         // 更新状态（检查中 / 下载进度 / 已下载）只重建顶部横幅，不重建整页：
@@ -112,12 +123,38 @@ public sealed class PanelView : Grid
         else Avalonia.Threading.Dispatcher.UIThread.Post(Apply);
     }
 
-    private void OnChanged()
+    private void OnChanged() => RefreshContent();
+
+    /// <summary>
+    /// 数据变了（报告 / 设置）但路由没变：能原地更新的页面原地更新，不换实例。
+    /// 磁盘页不看用量报告，只更新横幅和底栏（选中项、清理预览、清理结果都在页面实例上）；
+    /// 设置页用自己的 Rebuild（保留滚动位置、正在输入的令牌、「Show N more」）；
+    /// 其它滚动页重新构造，但回到原来的滚动位置。
+    /// </summary>
+    public void RefreshContent()
     {
         if (!Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
         {
-            Avalonia.Threading.Dispatcher.UIThread.Post(Rebuild);
+            Avalonia.Threading.Dispatcher.UIThread.Post(RefreshContent);
             return;
+        }
+        if (!SnapshotMode)
+        {
+            switch (_page)
+            {
+                case DiskPage when Route.Kind == AppRouteKind.Disk:
+                    RebuildBanners();
+                    UpdateChrome();
+                    return;
+                case SettingsPage settings when Route.Kind == AppRouteKind.Settings:
+                    RebuildBanners();
+                    settings.Rebuild();
+                    UpdateChrome();
+                    return;
+                case ScrollPage page when _restoreOverviewOffset is null && page.VerticalOffset > 0:
+                    _restoreOverviewOffset = page.VerticalOffset;
+                    break;
+            }
         }
         Rebuild();
     }
@@ -163,26 +200,10 @@ public sealed class PanelView : Grid
         if (animate) Motion.SwapContent(_contentHost, content);
         else _contentHost.Child = content;
 
-        _refreshButton.Opacity = _services.IsLoading || _services.Disk.IsLoading ? 0.45 : 1;
-        // 状态文字：正常运行时是真实时钟；--snapshot 时固定在报告时间（截图可复现，见 README）。
-        if (Route.Kind == AppRouteKind.Disk)
-        {
-            _statusText.Text = _services.Disk.IsLoading
-                ? L10n.Tr("menu.refreshing")
-                : _services.Disk.LastRefresh is not null
-                    ? L10n.TrL(null, "menu.updated_at", ShortDate.Clock(_services.Now))
-                    : L10n.Tr("menu.not_refreshed_yet");
-            ToolTip.SetTip(_statusText, _services.Disk.SourceDescription);
-        }
-        else
-        {
-            _statusText.Text = _services.IsLoading
-                ? L10n.Tr("menu.refreshing")
-                : _services.LastRefresh is not null
-                    ? L10n.TrL(null, "menu.updated_at", ShortDate.Clock(_services.Now))
-                    : L10n.Tr("menu.not_refreshed_yet");
-            ToolTip.SetTip(_statusText, _services.DescribeSource());
-        }
+        UpdateChrome();
+
+        // 底栏不随路由重建，分享按钮的显隐在这里切（总览 / 项目 / 桶，且已经有报告）。
+        if (_shareButton is not null) _shareButton.IsVisible = ShareButtonVisible();
 
         // 固定悬停卡（截图用）：内容建好后按 id 显示。
         if (HoverLayer.PinnedId is { } pinned && pinned.Contains(":hover:", StringComparison.Ordinal))
@@ -201,7 +222,7 @@ public sealed class PanelView : Grid
         _page = content;
         // 截图模式：滚动页交出内部内容，按整页高度渲染（和 Mac 的 TALL 截图一致）。
         if (SnapshotMode && content is ISnapshotPage snapshotPage) return snapshotPage.SnapshotBody;
-        // 返回总览：等这一页布局完成后把滚动位置放回去（动画不会改变最终位置）。
+        // 返回总览 / 同一页因数据刷新重建：等这一页布局完成后把滚动位置放回去（动画不会改变最终位置）。
         if (content is ScrollPage page && _restoreOverviewOffset is { } restore)
         {
             _restoreOverviewOffset = null;
@@ -296,20 +317,25 @@ public sealed class PanelView : Grid
     private void RestartToUpdate() => _services.Updates.RestartToUpdate();
 
     /// <summary>底栏：一条玻璃条，里面是无底的图标按钮。</summary>
-    /// <summary>底栏（Windows 11 的命令栏）：左边刷新 + 「Updated HH:MM」，右边三个图标按钮（带 tooltip）。</summary>
+    /// <summary>底栏（Windows 11 的命令栏）：左边刷新 + 「Updated HH:MM」，右边分享图 / 磁盘 / 设置 / 退出。</summary>
     private Border BuildFooter()
     {
-        var bar = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto,Auto") };
+        // 外观重建会换掉按钮宿主。停掉上一轮的勾，避免把勾画进新的底栏。
+        _shareEpoch++;
+        _shareTimer?.Stop();
+        _shareTimer = null;
+
+        var bar = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto,Auto,Auto") };
 
         // 底栏的图标 / 文字都按当前外观取色，所以每次构建都重新造（外观切换时会重建底栏）。
         _refreshButton = Ui.IconButton(Icons.Refresh(12, Palette.Secondary), () =>
         {
             // 刷新可能跑 CLI（几秒），放后台线程；用户主动刷新（取消待触发的防抖任务）。
+            // 刷新自己会发 Changed / Disk.Changed，这里不再额外通知，否则整页多重建一次。
             Task.Run(() =>
             {
                 if (Route.Kind == AppRouteKind.Disk) _services.Disk.Refresh(rescan: true);
                 else _services.RequestUserRefresh();
-                _services.NotifyChanged();
             });
         }, L10n.Tr("menu.refresh_now"));
         _statusText = Ui.Text("", 12, null, Palette.Secondary);
@@ -330,13 +356,29 @@ public sealed class PanelView : Grid
             return button;
         }
 
+        _shareGlyphs = new Panel { Width = 32, Height = 32 };
+        SetShareGlyph(false);
+        var shareInner = new Border
+        {
+            Width = 32,
+            Height = 32,
+            CornerRadius = new CornerRadius(6),
+            Background = Brushes.Transparent,
+            Child = _shareGlyphs,
+        };
+        _shareButton = new Clickable(shareInner, CopyUsageImage, L10n.Tr("menu.copy_usage_image"), radius: 6);
+        _shareButton.VerticalAlignment = VerticalAlignment.Center;
+        _shareButton.IsVisible = ShareButtonVisible();
+        Grid.SetColumn(_shareButton, 2);
+        bar.Children.Add(_shareButton);
+
         bar.Children.Add(IconCell(
             Icons.Disk(14, Route.Kind == AppRouteKind.Disk ? Palette.Link : Palette.Secondary),
-            ToggleDisk, L10n.Tr("menu.disk"), Route.Kind == AppRouteKind.Disk, 2));
+            ToggleDisk, L10n.Tr("menu.disk"), Route.Kind == AppRouteKind.Disk, 3));
         bar.Children.Add(IconCell(
             Icons.Gear(14, Route.Kind == AppRouteKind.Settings ? Palette.Link : Palette.Secondary),
-            ToggleSettings, L10n.Tr("menu.settings"), Route.Kind == AppRouteKind.Settings, 3));
-        bar.Children.Add(IconCell(Icons.Power(14, Palette.Secondary), Quit, L10n.Tr("menu.quit"), false, 4));
+            ToggleSettings, L10n.Tr("menu.settings"), Route.Kind == AppRouteKind.Settings, 4));
+        bar.Children.Add(IconCell(Icons.Power(14, Palette.Secondary), Quit, L10n.Tr("menu.quit"), false, 5));
 
         return new Border
         {
@@ -346,6 +388,58 @@ public sealed class PanelView : Grid
             Background = Palette.CardBackground,
             Padding = new Thickness(10, 4, 8, 4),
         };
+    }
+
+    /// <summary>总览、项目、桶有报告时才显示。磁盘 / 设置 / 加载中不显示。</summary>
+    private bool ShareButtonVisible() =>
+        _services.Report is not null &&
+        Route.Kind is AppRouteKind.Overview or AppRouteKind.Project or AppRouteKind.Bucket;
+
+    /// <summary>用当前时间范围和隐藏项目出一张分享图，放上剪贴板。成功后勾停留约 1.5 秒。</summary>
+    private void CopyUsageImage()
+    {
+        if (_services.Report is not { } report) return;
+        ShareRender? image;
+        try
+        {
+            var hidden = ProjectPrefs.Parse(_services.Settings.Str(SettingsKeys.HiddenProjects, ""));
+            var summary = ShareSummary.Build(
+                report,
+                _services.Settings.GetString(SettingsKeys.TimeRange),
+                _services.Now,
+                hidden);
+            image = ShareImageRunner.Render(summary);
+        }
+        catch (Exception e)
+        {
+            Trace.WriteLine($"kanjo: share image failed: {e.Message}");
+            return;
+        }
+
+        var owner = TopLevel.GetTopLevel(this)?.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        if (image is null || !ShareClipboard.TrySetPng(image.Png, image.Width, image.Height, image.Bgra, owner)) return;
+
+        var epoch = _shareEpoch;
+        SetShareGlyph(true);
+        _shareTimer?.Stop();
+        _shareTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+        _shareTimer.Tick += (_, _) =>
+        {
+            _shareTimer?.Stop();
+            if (epoch != _shareEpoch) return;
+            SetShareGlyph(false);
+        };
+        _shareTimer.Start();
+    }
+
+    private void SetShareGlyph(bool copied)
+    {
+        if (_shareGlyphs is null) return;
+        _shareGlyphs.Children.Clear();
+        var glyph = copied ? Icons.Check(14, Palette.Secondary) : Icons.Photo(14, Palette.Secondary);
+        glyph.HorizontalAlignment = HorizontalAlignment.Center;
+        glyph.VerticalAlignment = VerticalAlignment.Center;
+        _shareGlyphs.Children.Add(glyph);
     }
 
     /// <summary>磁盘图标：从磁盘页回到总览，其它情况进磁盘页（设置页切走时先应用设置）。</summary>
@@ -374,6 +468,51 @@ public sealed class PanelView : Grid
         else
         {
             Environment.Exit(0);
+        }
+    }
+
+    /// <summary>面板离开视觉树：退订全部事件，关掉的窗口不能再被刷新拽起来重建。</summary>
+    private void Detach()
+    {
+        Appearance.Unwatch(this);
+        _services.Changed -= OnChanged;
+        _services.UpdatesChanged -= RebuildBannersThreadSafe;
+        _services.NavigateRequested -= Navigate;
+        _services.Disk.Changed -= OnDiskChanged;
+    }
+
+    /// <summary>磁盘扫描只改底栏（按钮透明度、状态文字），不重建内容页。</summary>
+    private void OnDiskChanged()
+    {
+        if (!Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+        {
+            Avalonia.Threading.Dispatcher.UIThread.Post(UpdateChrome);
+            return;
+        }
+        UpdateChrome();
+    }
+
+    /// <summary>状态文字：正常运行时是真实时钟；--snapshot 时固定在报告时间（截图可复现，见 README）。</summary>
+    private void UpdateChrome()
+    {
+        _refreshButton.Opacity = _services.IsLoading || _services.Disk.IsLoading ? 0.45 : 1;
+        if (Route.Kind == AppRouteKind.Disk)
+        {
+            _statusText.Text = _services.Disk.IsLoading
+                ? L10n.Tr("menu.refreshing")
+                : _services.Disk.LastRefresh is not null
+                    ? L10n.TrL(null, "menu.updated_at", ShortDate.Clock(_services.Now))
+                    : L10n.Tr("menu.not_refreshed_yet");
+            ToolTip.SetTip(_statusText, _services.Disk.SourceDescription);
+        }
+        else
+        {
+            _statusText.Text = _services.IsLoading
+                ? L10n.Tr("menu.refreshing")
+                : _services.LastRefresh is not null
+                    ? L10n.TrL(null, "menu.updated_at", ShortDate.Clock(_services.Now))
+                    : L10n.Tr("menu.not_refreshed_yet");
+            ToolTip.SetTip(_statusText, _services.DescribeSource());
         }
     }
 

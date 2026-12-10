@@ -253,7 +253,7 @@ class WindowsSourceRootsTest(unittest.TestCase):
 
 
 class WindowsTimezoneTest(unittest.TestCase):
-    """zoneinfo needs the tzdata package on Windows; every fallback must be silent."""
+    """zoneinfo needs the tzdata package on Windows; fixed-offset fallback remains usable."""
 
     def test_local_zone_without_tzdata_uses_the_offset(self):
         with mock.patch("zoneinfo.ZoneInfo", side_effect=Exception("no tzdata")):
@@ -357,6 +357,22 @@ class Shell32StructTest(unittest.TestCase):
         raw = ctypes.cast(captured["pFrom"], ctypes.c_void_p)
         self.assertIsNotNone(raw.value)
 
+    def test_items_that_cannot_be_recycled_are_not_silently_destroyed(self):
+        # FOF_NOCONFIRMATION alone answers "permanently delete?" with Yes for items that
+        # do not fit in (or have no) Recycle Bin. FOF_WANTNUKEWARNING makes the shell ask.
+        captured = {}
+
+        def fake_operation(p_op):
+            captured["flags"] = ctypes.cast(p_op, ctypes.POINTER(winsupport.SHFILEOPSTRUCTW)).contents.fFlags
+            return 0
+
+        shell = mock.MagicMock()
+        shell.SHFileOperationW.side_effect = fake_operation
+        with mock.patch("kanjo.winsupport.is_windows", return_value=True), \
+             mock.patch("kanjo.winsupport._get_shell32", return_value=shell):
+            winsupport.recycle(["C:\\a\\b"])
+        self.assertTrue(captured["flags"] & winsupport.FOF_WANTNUKEWARNING)
+
     def test_aborted_operation_reports_an_error(self):
         def fake_operation(p_op):
             ctypes.cast(p_op, ctypes.POINTER(winsupport.SHFILEOPSTRUCTW)).contents.fAnyOperationsAborted = True
@@ -398,6 +414,9 @@ class RecycleBinTest(unittest.TestCase):
         })
         self.env.start()
         self.addCleanup(self.env.stop)
+        # The suite points KANJO_TRASH_DIR at a temp folder. This case is the
+        # unset path: Windows clean must use the Recycle Bin, not that folder.
+        os.environ.pop("KANJO_TRASH_DIR", None)
         winsupport._shell_backend = None
         self.addCleanup(setattr, winsupport, "_shell_backend", None)
 

@@ -2,6 +2,16 @@ import XCTest
 @testable import KanjoCore
 
 final class FormattingTests: KanjoTestCase {
+    func testCredits() {
+        XCTAssertEqual(Fmt.credits(0), "0")
+        XCTAssertEqual(Fmt.credits(0.004), "<0.01")
+        XCTAssertEqual(Fmt.credits(-0.004), "-<0.01")
+        XCTAssertEqual(Fmt.credits(0.5), "0.5")
+        XCTAssertEqual(Fmt.credits(12.345), "12.35")
+        XCTAssertEqual(Fmt.credits(1234.5), "1,234.5")
+        XCTAssertEqual(Fmt.credits(1000), "1,000")
+    }
+
     func testMoney() {
         XCTAssertEqual(Fmt.money(0), "$0.00")
         XCTAssertEqual(Fmt.money(0.0013), "<$0.01")
@@ -11,6 +21,8 @@ final class FormattingTests: KanjoTestCase {
         XCTAssertEqual(Fmt.money(1234.5), "$1,234.50")
         XCTAssertEqual(Fmt.money(-1.5), "-$1.50")
         XCTAssertEqual(Fmt.money(3, currency: "EUR"), "EUR 3.00")
+        XCTAssertEqual(Fmt.money(.nan), "—")
+        XCTAssertEqual(Fmt.money(.infinity), "—")
     }
 
     func testMenuBarMoney() {
@@ -52,20 +64,20 @@ final class FormattingTests: KanjoTestCase {
         XCTAssertEqual(MenuBarText.make(cost: 3056.88, currency: "USD", range: .sinceReset), "$3,057")
         XCTAssertEqual(MenuBarText.make(cost: 3056.88, currency: "USD", range: .billingCycle), "$3,057")
 
-        // Token 模式：固定窗口有后缀，其余无后缀
-        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .all), "23.5B")
-        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .today), "23.5B · \(TimeRange.today.menuBarSuffix!)")
-        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .days7), "23.5B · \(TimeRange.days7.shortLabel)")
-        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .days30), "23.5B · \(TimeRange.days30.shortLabel)")
-        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .lastWeek), "23.5B")
-        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .sinceReset), "23.5B")
-        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .billingCycle), "23.5B")
+        // Token 模式：数字带 tok 单位，固定窗口有后缀，其余无后缀
+        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .all), "23.5B tok")
+        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .today), "23.5B tok · \(TimeRange.today.menuBarSuffix!)")
+        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .days7), "23.5B tok · \(TimeRange.days7.shortLabel)")
+        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .days30), "23.5B tok · \(TimeRange.days30.shortLabel)")
+        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .lastWeek), "23.5B tok")
+        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .sinceReset), "23.5B tok")
+        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .billingCycle), "23.5B tok")
 
         // 统一模式入口
         XCTAssertEqual(MenuBarText.make(mode: .cost, cost: 100, tokens: 500, range: .today), "$100 · today")
-        XCTAssertEqual(MenuBarText.make(mode: .tokens, cost: 100, tokens: 500, range: .today), "500 · today")
+        XCTAssertEqual(MenuBarText.make(mode: .tokens, cost: 100, tokens: 500, range: .today), "500 tok · today")
         XCTAssertEqual(MenuBarText.make(mode: .cost, cost: 100, tokens: 500, range: .days7), "$100 · \(TimeRange.days7.shortLabel)")
-        XCTAssertEqual(MenuBarText.make(mode: .tokens, cost: 100, tokens: 500, range: .days7), "500 · \(TimeRange.days7.shortLabel)")
+        XCTAssertEqual(MenuBarText.make(mode: .tokens, cost: 100, tokens: 500, range: .days7), "500 tok · \(TimeRange.days7.shortLabel)")
     }
 
     func testTokens() {
@@ -129,7 +141,7 @@ final class FormattingTests: KanjoTestCase {
         XCTAssertEqual(Fmt.tokens(9999), "9999")
         XCTAssertEqual(Fmt.tokens(12_345), "1.2万")
         XCTAssertEqual(Fmt.tokens(23_500_000_000), "235亿")
-        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .all), "235亿")
+        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .all), "235亿 tok")
     }
 
     func testTokensFr() {
@@ -155,7 +167,7 @@ final class FormattingTests: KanjoTestCase {
         XCTAssertEqual(Fmt.tokens(12_345), "12,3k")
         XCTAssertEqual(Fmt.tokens(188_000_000), "188M")
         XCTAssertEqual(Fmt.tokens(23_500_000_000), "23,5Md")
-        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .all), "23,5Md")
+        XCTAssertEqual(MenuBarText.make(tokens: 23_500_000_000, range: .all), "23,5Md tok")
     }
 
     func testPerMonthAndMultiple() {
@@ -183,6 +195,8 @@ final class FormattingTests: KanjoTestCase {
         XCTAssertEqual(Fmt.percent(1), "100%")
         XCTAssertEqual(Fmt.percent(0.6), "60%")
         XCTAssertEqual(Fmt.percent(0.004), "0.4%")
+        XCTAssertEqual(Fmt.percent(.nan), "—")
+        XCTAssertEqual(Fmt.percent(.infinity), "—")
     }
 
     func testDay() {

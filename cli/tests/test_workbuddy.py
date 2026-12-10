@@ -1,4 +1,7 @@
+import json
 import os
+import json
+import tempfile
 import unittest
 
 from kanjo.pricing import default_book
@@ -41,6 +44,19 @@ class WorkBuddySourceTest(unittest.TestCase):
         self.assertEqual(msg.key, "workbuddy:wb-sess-1:msg-1")
         self.assertEqual(session.tool_paths, [["/Users/alice/Projects/demo/login.py"]])
 
+    def test_malformed_message_does_not_hide_fixture_usage(self):
+        fixture = workbuddy.discover([FIXTURE_WB])[0][0]
+        with open(fixture) as handle:
+            lines = handle.readlines()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "session.jsonl")
+            with open(path, "w") as handle:
+                handle.write(json.dumps({"type": "assistant", "message": "broken"}) + "\n")
+                handle.writelines(lines)
+            session = workbuddy.parse_file(path)
+        self.assertEqual(len(session.messages), 1)
+        self.assertEqual(session.messages[0].input, 1100)
+
     def test_cost_glm52(self):
         discovered = workbuddy.discover([FIXTURE_WB])
         session = workbuddy.parse_file(discovered[0][0])
@@ -55,6 +71,33 @@ class WorkBuddySourceTest(unittest.TestCase):
             cache_write=msg.cache_write,
         )
         self.assertGreater(cost, 0.0)
+
+    def test_credit_from_raw_usage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "wb-credits.jsonl")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "timestamp": 1767274800000,
+                    "type": "assistant",
+                    "cwd": "/Users/alice/Projects/demo",
+                    "providerData": {
+                        "messageId": "msg-1",
+                        "requestModelName": "GLM-5.2",
+                        "rawUsage": {
+                            "prompt_tokens": 1000,
+                            "completion_tokens": 200,
+                            "total_tokens": 1200,
+                            "cache_read_input_tokens": 100,
+                            "cache_creation_input_tokens": 0,
+                            "credit": 2.37,
+                        },
+                    },
+                    "message": {"usage": {"input_tokens": 1000, "output_tokens": 200}},
+                }) + "\n")
+            discovered = workbuddy.discover([tmp])
+            session = workbuddy.parse_file(discovered[0][0])
+            self.assertEqual(len(session.messages), 1)
+            self.assertAlmostEqual(session.messages[0].credits, 2.37)
 
 
 if __name__ == "__main__":

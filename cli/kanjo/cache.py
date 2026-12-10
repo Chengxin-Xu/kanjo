@@ -22,7 +22,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from .sources.base import Message, ParseError, Session
 
-CACHE_VERSION = 6
+CACHE_VERSION = 7
 REPO_CACHE_VERSION = 2
 NEGATIVE_TTL_MIN = 1800.0  # 30 min
 NEGATIVE_TTL_MAX = 7200.0  # 2 h
@@ -33,7 +33,7 @@ def _negative_ttl(path: str) -> float:
 
 
 _MSG_FIELDS = ("ts", "model", "input", "output", "cache_read", "cache_write", "cache_write_1h",
-               "thinking", "cwd", "branch", "key", "account", "gen_s", "ttft_s")
+               "thinking", "cwd", "branch", "key", "account", "gen_s", "ttft_s", "credits")
 _FILE_LIKE = re.compile(r"[^.]\.[A-Za-z0-9]{1,10}$")
 
 
@@ -45,8 +45,16 @@ def _cache_dir() -> str:
     return winsupport.kanjo_cache_dir()
 
 
+def source_path(path: str) -> str:
+    """Return the backing file of a discovered session."""
+    head, delimiter, _ = path.partition("::")
+    if delimiter and (head.endswith((".db", ".sqlite", ".sqlite3", ".jsonl")) or os.path.isfile(head)):
+        return head
+    return path
+
+
 def _signature(path: str) -> Optional[list]:
-    stat_path = path.split("::", 1)[0] if "::" in path else path
+    stat_path = source_path(path)
     try:
         st = os.stat(stat_path)
     except OSError:
@@ -58,13 +66,39 @@ def _signature(path: str) -> Optional[list]:
             wal_sig = [st_wal.st_size, st_wal.st_mtime_ns]
         except OSError:
             wal_sig = None
+    elif stat.S_ISDIR(st.st_mode):
+        # A session directory (QwenWork): its own stat does not change when
+        # segment files grow or appear, so fold in every segment's stat.
+        wal_sig = []
+        for sub in ("segments", ""):
+            seg_dir = os.path.join(stat_path, sub) if sub else stat_path
+            try:
+                names = sorted(n for n in os.listdir(seg_dir) if n.endswith(".jsonl"))
+            except OSError:
+                continue
+            for name in names:
+                try:
+                    st_seg = os.stat(os.path.join(seg_dir, name))
+                except OSError:
+                    continue
+                wal_sig.append([sub, name, st_seg.st_size, st_seg.st_mtime_ns])
     else:
         wal_sig = None
     return [main_sig, wal_sig]
 
 
+def _dump_message(m: Message) -> list:
+    """Message as a list; trailing fields still at their defaults are left off to keep the cache small."""
+    row = [m.ts, m.model, m.input, m.output, m.cache_read, m.cache_write, m.cache_write_1h,
+           m.thinking, m.cwd, m.branch, m.key, m.account, m.gen_s, m.ttft_s, m.credits]
+    defaults = (None, None, 0.0)  # gen_s, ttft_s, credits
+    while len(row) > 12 and row[-1] == defaults[len(row) - 13]:
+        row.pop()
+    return row
+
+
 def _dump_session(s: Session) -> dict:
-    return {
+    out = {
         "id": s.id,
         "agent": s.agent,
         "file": s.file,
@@ -73,48 +107,16 @@ def _dump_session(s: Session) -> dict:
         "origin_ts": s.origin_ts,
         "cwd": s.cwd,
         "branch": s.branch,
-        "messages": [
-            (
-                [
-                    m.ts,
-                    m.model,
-                    m.input,
-                    m.output,
-                    m.cache_read,
-                    m.cache_write,
-                    m.cache_write_1h,
-                    m.thinking,
-                    m.cwd,
-                    m.branch,
-                    m.key,
-                    m.account,
-                    m.gen_s,
-                    m.ttft_s,
-                ]
-                if (m.gen_s is not None or m.ttft_s is not None)
-                else [
-                    m.ts,
-                    m.model,
-                    m.input,
-                    m.output,
-                    m.cache_read,
-                    m.cache_write,
-                    m.cache_write_1h,
-                    m.thinking,
-                    m.cwd,
-                    m.branch,
-                    m.key,
-                    m.account,
-                ]
-            )
-            for m in s.messages
-        ],
+        "messages": [_dump_message(m) for m in s.messages],
         "tool_paths": [list(call) for call in s.tool_paths],
         "subagent_of": s.subagent_of,
         "title": s.title,
         "cwd_counts": dict(s.cwd_counts),
         "remote_hints": dict(s.remote_hints),
     }
+    if s.source:
+        out["source"] = s.source  # only agents with several front ends; others dump as before
+    return out
 
 
 def _load_session(d: dict) -> Session:
@@ -133,12 +135,13 @@ def _load_session(d: dict) -> Session:
         title=d.get("title", ""),
         cwd_counts=d.get("cwd_counts") or {},
         remote_hints=d.get("remote_hints") or {},
+        source=d.get("source") if isinstance(d.get("source"), str) else None,
     )
     try:
         s.messages = [Message(*row) for row in msgs]
     except TypeError:
         s.messages = [
-            Message(*row) if len(row) in (11, 12, 13, 14) else Message(**dict(zip(_MSG_FIELDS, row)))
+            Message(*row) if len(row) in (11, 12, 13, 14, 15) else Message(**dict(zip(_MSG_FIELDS, row)))
             for row in msgs
         ]
     return s
@@ -161,6 +164,8 @@ class RepoCache:
         self.dirty = False
         self._stat_sig_cache: Dict[str, Optional[list]] = {}
         self._stat_isdir_cache: Dict[str, bool] = {}
+        self._lexists_cache: Dict[str, bool] = {}
+        self._config_sig_cache: Dict[str, Optional[list]] = {}
         try:
             with open(self.path, "r", encoding="utf-8") as handle:
                 data = json.load(handle)
@@ -176,6 +181,10 @@ class RepoCache:
         entry = self.entries.get(path)
         cur = path
         if entry is None:
+            # Directories passed over on the way to a cached ancestor. Any of them
+            # may hold its own repository (submodule, inner clone, a repo at ~
+            # cached above a project), which is nearer than the ancestor's.
+            skipped = [] if _FILE_LIKE.search(os.path.basename(path)) else [path]
             while True:
                 parent = os.path.dirname(cur)
                 if not parent or parent == cur:
@@ -184,6 +193,8 @@ class RepoCache:
                 cand = self.entries.get(cur)
                 if cand is not None:
                     if cand.get("repo") is not None:
+                        if any(self._has_dotgit(d, fs_root) for d in skipped):
+                            return False, None
                         entry = cand
                         break
                     else:
@@ -200,6 +211,7 @@ class RepoCache:
                                         self.entries[path] = cand
                                         return True, None
                         break
+                skipped.append(cur)
 
         if entry is None:
             return False, None
@@ -233,7 +245,7 @@ class RepoCache:
             self._stat_sig_cache[stat_path] = current_sig
             self._stat_isdir_cache[stat_path] = is_dir
 
-        if current_sig is not None:
+        if current_sig is not None and entry.get("cfg") == self._config_sig(entry.get("repo"), fs_root):
             if current_sig == sig or (is_dir and current_sig[1] == sig[1]):
                 if current_sig != sig:
                     entry["sig"] = current_sig
@@ -245,8 +257,34 @@ class RepoCache:
         # Invalidate: .git was moved, deleted, or changed
         return False, None
 
+    def _has_dotgit(self, directory: str, fs_root: str) -> bool:
+        stat_path = os.path.join((fs_root + directory) if fs_root else directory, ".git")
+        found = self._lexists_cache.get(stat_path)
+        if found is None:
+            found = os.path.lexists(stat_path)
+            self._lexists_cache[stat_path] = found
+        return found
+
+    def _config_sig(self, repo: Optional[dict], fs_root: str) -> list:
+        """(size, mtime_ns) of the config file of ``repo`` and of each enclosing
+        repo it falls back to. The remote is read from there, and git rewrites it
+        by renaming a lock file over it, which leaves the .git inode unchanged."""
+        out = []
+        while isinstance(repo, dict):
+            common = repo.get("common_dir") or ""
+            cfg_path = os.path.join((fs_root + common) if fs_root else common, "config")
+            if cfg_path not in self._config_sig_cache:
+                try:
+                    st = os.stat(cfg_path)
+                    self._config_sig_cache[cfg_path] = [st.st_size, st.st_mtime_ns]
+                except OSError:
+                    self._config_sig_cache[cfg_path] = None
+            out.append(self._config_sig_cache[cfg_path])
+            repo = repo.get("outer")
+        return out
+
     def put(self, path: str, repo: Optional[dict], dotgit: Optional[str] = None,
-            sig: Optional[list] = None, now: Optional[float] = None) -> None:
+            sig: Optional[list] = None, now: Optional[float] = None, fs_root: str = "") -> None:
         if repo is None:
             current_time = time.time() if now is None else now
             self.entries[path] = {"repo": None, "ts": current_time}
@@ -257,6 +295,7 @@ class RepoCache:
                     "repo": repo,
                     "dotgit": dotgit,
                     "sig": sig,
+                    "cfg": self._config_sig(repo, fs_root),
                 }
                 self.dirty = True
 
@@ -380,7 +419,7 @@ class WorktreeCache:
                     pass
 
 
-ATTRIBUTION_CACHE_VERSION = 2
+ATTRIBUTION_CACHE_VERSION = 3  # 3: per-source Antigravity labels, non-git folder projects
 
 
 def _session_attribution_sig(session: Session) -> str:
@@ -462,6 +501,13 @@ class AttributionCache:
             del data
             os.replace(tmp, self.path)
             self.dirty = False
+            current = os.path.basename(self.path)
+            for fname in os.listdir(self.dir):
+                if fname.startswith("attribution-cache-v") and fname.endswith(".json") and fname != current:
+                    try:
+                        os.unlink(os.path.join(self.dir, fname))
+                    except OSError:
+                        pass
         except OSError:
             pass
         finally:
@@ -482,9 +528,15 @@ class SessionCache:
         self.attr_cache = AttributionCache(self.dir)
         self.entries: Dict[str, dict] = {}
         self.used = set()
+        # None: a full scan (or a save that did not come from scan) drops every
+        # unseen file. A set: only those agents were opened, so other agents stay.
+        # scan() sets this; build_export() saves again afterwards and must see it.
+        self._evict_agents: Optional[Set[str]] = None
         self.modified_keys: Set[str] = set()
         self.dirty = False
         self.dirty_keys: Set[str] = set()
+        # entries whose content is unchanged and only got a new file signature
+        self.sig_keys: Set[str] = set()
         self._session_cache: Dict[str, Session] = {}
         try:
             with open(self.path, "r", encoding="utf-8") as handle:
@@ -508,6 +560,8 @@ class SessionCache:
                             self.entries.pop(k, None)
                         elif "v" in row:
                             self.entries[k] = row["v"]
+                        elif "s" in row and k in self.entries:
+                            self.entries[k]["sig"] = row["s"]
             except (OSError, ValueError):
                 pass
 
@@ -545,6 +599,8 @@ class SessionCache:
             dumped = _dump_session(session)
             if entry is not None and entry.get("session") == dumped:
                 entry["sig"] = sig
+                self.dirty = True
+                self.sig_keys.add(key)
                 if agent == "antigravity":
                     self._apply_antigravity_accounts(session)
                 return session
@@ -560,10 +616,8 @@ class SessionCache:
 
     def _apply_antigravity_accounts(self, session: Session) -> None:
         try:
-            from .antigravity_accounts import get_account_index
-            idx = get_account_index()
-            for m in session.messages:
-                m.account = idx.attribute(session.id, m.ts)
+            from .antigravity_accounts import apply_accounts
+            apply_accounts(session)
         except Exception:
             pass
 
@@ -581,7 +635,12 @@ class SessionCache:
         except OSError:
             pass
 
-        stale = set(self.entries) - self.used
+        unused = set(self.entries) - self.used
+        scope = self._evict_agents
+        if scope is None:
+            stale = unused
+        else:
+            stale = {key for key in unused if key.split("\0", 1)[0] in scope}
         for key in stale:
             del self.entries[key]
         if not (self.dirty or stale):
@@ -591,7 +650,8 @@ class SessionCache:
             return
 
         # Proportional save: append to journal if under threshold and parse-cache exists
-        if os.path.isfile(self.path) and not stale and self.dirty_keys and len(self.dirty_keys) <= 500:
+        if (os.path.isfile(self.path) and not stale and (self.dirty_keys or self.sig_keys)
+                and len(self.dirty_keys) <= 500):
             try:
                 j_size = os.path.getsize(self.journal_path) if os.path.isfile(self.journal_path) else 0
                 if j_size < 5 * 1024 * 1024:
@@ -599,8 +659,12 @@ class SessionCache:
                         for key in sorted(self.dirty_keys):
                             if key in self.entries:
                                 handle.write(json.dumps({"k": key, "v": self.entries[key]}, ensure_ascii=False) + "\n")
+                        for key in sorted(self.sig_keys - self.dirty_keys):
+                            if key in self.entries:
+                                handle.write(json.dumps({"k": key, "s": self.entries[key]["sig"]}, ensure_ascii=False) + "\n")
                     self.dirty = False
                     self.dirty_keys.clear()
+                    self.sig_keys.clear()
                     self.repo_cache.save()
                     self.worktree_cache.save()
                     self.attr_cache.save()
@@ -625,6 +689,7 @@ class SessionCache:
                 pass
             self.dirty = False
             self.dirty_keys.clear()
+            self.sig_keys.clear()
         except OSError:
             pass  # a cache that cannot be written only costs speed
         finally:
