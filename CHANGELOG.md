@@ -13,6 +13,10 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - iPhone: an Agents page with each agent's tokens, cost, credits, subscription multiple and quota, and a detail page with the token mix, models, output speed and where the money went.
 - iPhone: a medium "Usage" widget with today's cost, tokens and credits, and quota for up to three agents.
 
+### Changed
+
+- macOS: the overview shows the project chart and list above Subscription Value.
+
 ### Fixed
 
 - iPhone Agents detail: usage outside any project is listed, so "where the money went" adds up to the agent's total.
