@@ -8,6 +8,8 @@ from datetime import datetime, timezone, timedelta
 import io
 import json
 import os
+import shutil
+import sys
 import tempfile
 import time
 import unittest
@@ -42,7 +44,7 @@ from kanjo.tui.term import (
     apply_mouse_event, mouse_click_key, mouse_event_kind, run_curses_tui,
     run_export_subprocess, visible_row_count
 )
-from kanjo.tui.i18n import resolve_lang, t
+from kanjo.tui.i18n import app_language, resolve_lang, t
 from kanjo.antigravity_accounts import compute_antigravity_accounts_window
 from kanjo.sources.base import Message, Session
 from kanjo import cli
@@ -1195,6 +1197,26 @@ class TUIMouseCliTest(unittest.TestCase):
 
 
 class TUIi18nTest(unittest.TestCase):
+    def test_app_language_skips_defaults_when_data_dir_set(self):
+        data = tempfile.mkdtemp(prefix="kanjo-lang-")
+        self.addCleanup(shutil.rmtree, data, True)
+        with mock.patch.dict(os.environ, {"KANJO_DATA_DIR": data}, clear=True), \
+                mock.patch("kanjo.tui.i18n.subprocess.run") as run, \
+                mock.patch("builtins.open") as opened:
+            self.assertIsNone(app_language())
+        run.assert_not_called()
+        opened.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "darwin", "defaults read is macOS only")
+    def test_app_language_reads_defaults_when_unisolated(self):
+        fake = mock.Mock(returncode=0, stdout="zh-Hans\n")
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch("kanjo.tui.i18n.subprocess.run", return_value=fake) as run, \
+                mock.patch("builtins.open") as opened:
+            self.assertEqual(app_language(), "zh-Hans")
+        run.assert_called_once()
+        opened.assert_not_called()
+
     def test_chinese_compact_tokens(self):
         self.assertEqual(format_tokens(9999, "zh"), "9999")
         self.assertEqual(format_tokens(10000, "zh"), "1万")
@@ -2390,12 +2412,15 @@ class TUIAgentPerfAndDetailTest(unittest.TestCase):
         costs = [s.cost for s in det_all.project_shares]
         self.assertEqual(costs, sorted(costs, reverse=True))
 
-        # TODAY range recomputes tokens, perf, and splits multi-model session as estimated
+        # TODAY range recomputes tokens and perf; splitting a multi-model session by tokens is not a price estimate
         det_today = build_agent_detail(doc, "claude", TimeRange.TODAY, now=now, lang="en")
         self.assertEqual(det_today.perf_samples, 12)
         self.assertEqual(det_today.input_tokens + det_today.output_tokens
                          + det_today.cache_read_tokens + det_today.cache_write_tokens, 8100)
-        self.assertTrue(all(m.estimated for m in det_today.models))
+        # Only a model whose price is unknown stays "estimated"; the split itself adds no flag.
+        today_est = {m.model: m.estimated for m in det_today.models}
+        self.assertFalse(today_est.get("claude-opus-5-5", False))
+        self.assertTrue(all(est == (model == "claude-fable-5-2") for model, est in today_est.items()))
 
         # Grok: zero cache read & no speed samples -> "0%" hit, "—" speed/TTFT, no models
         det_grok = build_agent_detail(doc, "grok", TimeRange.ALL, now=now, lang="en")
@@ -3184,3 +3209,97 @@ class TestAntigravityDetailByAccount(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TUIRegressionTest(unittest.TestCase):
+    @unittest.skipIf(curses is None, "requires curses")
+    def test_enter_on_summary_row_does_not_open_detail(self):
+        doc = load_sample_fixture()
+        derived = ViewModelCache().get_or_build(doc, TUIState(version="test"))
+        for summary in derived.project_footers:
+            with self.subTest(row=summary.id):
+                states = []
+
+                def capture_render(*args, **kwargs):
+                    states.append((kwargs["state"].detail_open, kwargs["state"].detail_project))
+                    return render_ui(*args, **kwargs)
+
+                scr = FakeStdscr(width=110, height=34, keys=[10, ord("q")])
+                with mock.patch("kanjo.tui.term.build_project_rows", return_value=[summary]), \
+                        mock.patch("kanjo.tui.term.render_ui", side_effect=capture_render):
+                    run_curses_tui(scr, initial_doc=doc, data_path="fake.json", no_color=True)
+                self.assertGreaterEqual(len(states), 2)
+                self.assertTrue(all(not opened and project is None for opened, project in states))
+
+    def test_token_sort_keeps_summary_rows_in_place(self):
+        doc = load_sample_fixture()
+        doc["projects"] = [dict(doc["projects"][0], name="small", id="small", tokens={"total": 10}),
+                           dict(doc["projects"][0], name="large", id="large", tokens={"total": 100})]
+        derived = ViewModelCache().get_or_build(doc, TUIState(version="test"))
+        small, large = sorted(derived.project_rows, key=lambda row: row.project["tokens"]["total"])
+        bucket, total = derived.project_footers[0], derived.project_footers[-1]
+        for descending, expected in ((True, ["large", bucket.id, "small", total.id]),
+                                     (False, ["small", bucket.id, "large", total.id])):
+            with self.subTest(descending=descending):
+                rows = [small, bucket, large, total]
+                state = TUIState(version="test", sort_column="tokens", sort_descending=descending)
+                with mock.patch("kanjo.tui.term.build_project_rows", return_value=rows):
+                    result = ViewModelCache().get_or_build(doc, state)
+                self.assertEqual([row.id for row in result.project_rows], expected)
+
+    @unittest.skipIf(curses is None, "requires curses")
+    def test_filtered_project_detail_uses_visible_row(self):
+        doc = load_sample_fixture()
+        filtered = filter_report(doc)
+        target = filtered.projects[-1]["name"]
+        scr = FakeStdscr(width=110, height=34, keys=[ord('/')] +
+                         [ord(c) for c in target] + [10, 10, ord('q')])
+        run_curses_tui(scr, initial_doc=doc, data_path="fake.json", no_color=True)
+        self.assertIn("Project: " + target, screen_text(scr))
+
+    def test_sort_uses_exact_token_values(self):
+        doc = load_sample_fixture()
+        doc["projects"] = [dict(doc["projects"][0], name="a-small", id="small", tokens={"total": 1000001}),
+                           dict(doc["projects"][0], name="z-large", id="large", tokens={"total": 1040000})]
+        state = TUIState(version="test", sort_column="tokens", sort_descending=True)
+        rows = ViewModelCache().get_or_build(doc, state).project_rows
+        self.assertEqual([r.name for r in rows], ["z-large", "a-small"])
+
+    def test_overwriting_wide_character_clears_both_cells(self):
+        canvas = Canvas(4, 1)
+        canvas.draw_text(0, 0, "界")
+        canvas.draw_text(1, 0, "X")
+        self.assertEqual(canvas.get_line_text(0), " X  ")
+
+    @unittest.skipIf(curses is None, "requires curses")
+    def test_resize_is_processed_while_filtering(self):
+        scr = FakeStdscr(keys=[ord('/'), curses.KEY_RESIZE, 27, ord('q')])
+        with mock.patch("kanjo.tui.term.curses.resizeterm") as resize:
+            run_curses_tui(scr, initial_doc=load_sample_fixture(), data_path="fake.json", no_color=True)
+        resize.assert_called_once_with(scr.h, scr.w)
+
+    def test_tiny_hitboxes_are_valid(self):
+        for w, h in ((20, 5), (1, 5)):
+            canvas = Canvas(w, h)
+            boxes = render_ui(canvas, TUIState(version="test"), filtered=None)
+            for y, x0, x1, _ in boxes:
+                self.assertTrue(0 <= y < h and 0 <= x0 <= x1 < w, (w, h, y, x0, x1))
+
+    def test_open_project_detail_tracks_new_range(self):
+        doc = load_sample_fixture()
+        now = parse_iso_dt(doc['generated_at'], default_tz=get_tz(doc))
+        cache = ViewModelCache()
+        state = TUIState(version='test', detail_open=True)
+        all_data = cache.get_or_build(doc, state, now=now)
+        state.detail_project = all_data.filtered.projects[0]
+        state.time_range = TimeRange.TODAY
+        result = cache.get_or_build(doc, state, now=now)
+        current = next(p for p in result.filtered.projects if p.get('id') == state.detail_project.get('id'))
+        expected = build_project_detail(current, now, get_tz(doc))
+        self.assertEqual(result.detail_vm.cost_str, expected.cost_str)
+
+    @unittest.skipIf(curses is None, "requires curses")
+    def test_terminal_without_color_uses_reverse_selection(self):
+        scr = FakeStdscr(width=100, height=30, keys=[ord('q')])
+        with mock.patch('kanjo.tui.term.curses.has_colors', return_value=False):
+            run_curses_tui(scr, initial_doc=load_sample_fixture(), data_path='fake.json')
+        self.assertTrue(reverse_cells(scr))

@@ -11,7 +11,7 @@ public sealed class ConfigDataSource
     private IReadOnlyDictionary<string, IReadOnlyList<KnownPlan>>? _cachedPlans;
     private bool _attempted;
 
-    public Func<CliRunner> Runner { get; }
+    public Func<CliRunner> Runner { get; set; }
 
     public ConfigDataSource(Func<CliRunner> runner) => Runner = runner;
 
@@ -133,6 +133,9 @@ public sealed class ConfigDataSource
 
     public void SetFamilyAgents(string? agents) =>
         Execute(ConfigCommand.FamilyAgentsArguments(agents));
+
+    public void SetAntigravityAccountPlan(string email, string? plan) =>
+        Execute(ConfigCommand.AntigravityAccountPlanArguments(email, plan));
 }
 
 /// <summary>
@@ -147,6 +150,7 @@ public static class SettingsAgentList
         "claude", "codex", "antigravity", "grok", "copilot", "minimax", "qwen", "commandcode", "opencode", "pi",
         "workbuddy", "workbuddy_ai", "grok_bot", "qoderwork", "qodercli", "qodercli_cn", "zcode", "kimicode", "musecode",
         "codebuddy", "qoder_ide", "hermes", "openclaw", "devin", "mimocode", "prime_agent", "omp", "deepseek_harness", "qwenwork",
+        "trae", "trae_cn",
     ];
 
     public static List<string> SubscriptionAgents(UsageReport report, string? editingAgent = null)

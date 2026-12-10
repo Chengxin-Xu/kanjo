@@ -493,8 +493,15 @@ def cmd_disk(args) -> int:
         if not args.ids and not args.merged_worktrees:
             print("kanjo: disk clean needs entry ids or --merged-worktrees", file=sys.stderr)
             return 2
+        try:
+            only_paths = json.loads(sys.stdin.read() if args.only_paths == "-" else args.only_paths) if args.only_paths is not None else None
+            if args.only_paths is not None and (not isinstance(only_paths, list) or not all(isinstance(p, str) for p in only_paths)):
+                raise ValueError()
+        except ValueError:
+            print("kanjo: --only-paths expects a JSON array of paths", file=sys.stderr)
+            return 2
         doc = disk_clean(args.ids, older_than_days=days, dry_run=bool(args.dry_run), yes=bool(args.yes),
-                         merged_worktrees=bool(args.merged_worktrees))
+                         merged_worktrees=bool(args.merged_worktrees), only_paths=only_paths)
         sys.stdout.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
         return 0
     doc = disk_report(max_age=args.max_age, rescan=args.rescan)
@@ -653,7 +660,13 @@ def cmd_usage(args) -> int:
             lang=lang,
             detail_agent=getattr(args, "detail", None),
         )
-        sys.stdout.write(snapshot)
+        try:
+            sys.stdout.write(snapshot)
+        except UnicodeEncodeError:
+            # A stdout that cannot encode some character (project names, a
+            # non-UTF-8 locale) gets a replacement mark instead of a crash.
+            enc = getattr(sys.stdout, "encoding", None) or "ascii"
+            sys.stdout.write(snapshot.encode(enc, errors="replace").decode(enc))
         sys.stdout.flush()
         return 0
 
@@ -704,7 +717,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kanjo",
         description="How much AI money did each git repo cost? Scans local Claude Code, "
-                    "Antigravity CLI and Codex CLI logs and attributes every session to a project.")
+                    "Antigravity and Codex CLI logs and attributes every session to a project.")
     parser.add_argument("--version", action="version", version="kanjo " + __version__)
     sub = parser.add_subparsers(dest="command")
 
@@ -780,6 +793,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--merged-worktrees", action="store_true",
                    help="also every git worktree whose branch is merged into the default branch")
     c.add_argument("--older-than", metavar="ND", help="only files older than N days, for example 30d")
+    c.add_argument("--only-paths", metavar="JSON|-", help="restrict moves to preview paths in a JSON array, or read it from stdin with -")
     c.add_argument("--dry-run", action="store_true", help="print the plan and do not move anything")
     c.add_argument("--yes", action="store_true", help="actually move files; without this, nothing moves")
     c.set_defaults(func=cmd_disk)
@@ -862,6 +876,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    if winsupport.is_windows() and "PYTHONIOENCODING" not in os.environ:
+        for stream, errors in ((sys.stdout, "strict"), (sys.stderr, "replace")):
+            encoding = getattr(stream, "encoding", None)
+            if encoding and encoding.lower().replace("_", "-") not in ("utf-8", "utf8"):
+                reconfigure = getattr(stream, "reconfigure", None)
+                if reconfigure:
+                    reconfigure(encoding="utf-8", errors=errors)
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):

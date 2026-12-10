@@ -16,19 +16,15 @@ struct ProjectDetailView: View {
 
     private var currency: String { report.currency }
 
-    private var filtered: FilteredProject {
-        RangeEngine.filter(project, range: RangeEngine.spec(range, report: report),
-                           fallbackAgent: OverviewView.fallbackAgent(project))
-    }
-
     var body: some View {
-        let result = filtered
+        let spec = RangeEngine.spec(range, report: report)
+        let result = RangeEngine.filter(project, range: spec, fallbackAgent: OverviewView.fallbackAgent(project))
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
                 header(result)
                 tokensSection(result)
                 agentsSection(result)
-                modelsSection
+                modelsSection(ModelAggregation.aggregate(project: result, spec: spec))
                 dayChartSection(result)
             }
             .padding(.horizontal, 16)
@@ -65,13 +61,19 @@ struct ProjectDetailView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
+                    if result.credits > 0 {
+                        Text(L10n.tr("overview.credits_count", Fmt.credits(result.credits)))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                 }
                 Spacer(minLength: 8)
                 VStack(alignment: .trailing, spacing: 3) {
                     Text(L10n.tr("project.last_8_weeks"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    ProjectHeatStrip(weeks: project.heatWeeks(endingOn: report.heatEndDate))
+                    ProjectHeatStrip(weeks: project.heatWeeks(endingOn: report.heatEndDate, timezone: RangeEngine.timezone(of: report)))
                 }
                 .padding(.bottom, 4)
             }
@@ -142,14 +144,18 @@ struct ProjectDetailView: View {
             (tokens.cacheWrite, IOSPalette.tokenCacheWrite),
         ]
         let visible = parts.filter { $0.tokens > 0 }
-        let total = max(visible.reduce(0) { $0 + $1.tokens }, 1)
         return GeometryReader { geo in
-            let available = max(geo.size.width - CGFloat(max(visible.count - 1, 0)), 0)
+            let widths = LayoutMath.segmentWidths(
+                available: geo.size.width,
+                weights: visible.map { Double($0.tokens) },
+                gap: 1,
+                minWidth: 2
+            )
             HStack(spacing: 1) {
-                ForEach(Array(visible.enumerated()), id: \.offset) { _, part in
+                ForEach(Array(visible.enumerated()), id: \.offset) { index, part in
                     Rectangle()
                         .fill(part.color)
-                        .frame(width: max(available * CGFloat(part.tokens) / CGFloat(total), 2))
+                        .frame(width: widths[index])
                 }
             }
             .clipShape(Capsule())
@@ -216,7 +222,10 @@ struct ProjectDetailView: View {
                                 Capsule().fill(Color.primary.opacity(0.06))
                                 Capsule()
                                     .fill(IOSPalette.agent(agent.agent))
-                                    .frame(width: max(2, geo.size.width * CGFloat(maxCost > 0 ? agent.cost / maxCost : 0)))
+                                    .frame(width: LayoutMath.barWidth(
+                                        available: geo.size.width,
+                                        fraction: maxCost > 0 ? agent.cost / maxCost : 0
+                                    ))
                             }
                         }
                         .frame(height: 8)
@@ -242,33 +251,37 @@ struct ProjectDetailView: View {
 
     private func agentDetail(_ agent: AgentCost, result: FilteredProject) -> String {
         let percent = Fmt.percent(result.cost > 0 ? agent.cost / result.cost : 0)
+        let base: String
         if agent.sessions > 0 {
-            return L10n.tr("project.agent_detail", agent.sessions, Fmt.tokens(agent.tokens.total), percent)
+            base = L10n.tr("project.agent_detail", agent.sessions, Fmt.tokens(agent.tokens.total), percent)
+        } else {
+            base = L10n.tr("project.agent_detail_no_sessions", Fmt.tokens(agent.tokens.total), percent)
         }
-        return L10n.tr("project.agent_detail_no_sessions", Fmt.tokens(agent.tokens.total), percent)
+        guard agent.credits > 0 else { return base }
+        return base + " · " + L10n.tr("overview.credits_count", Fmt.credits(agent.credits))
     }
 
     private static func shareText(_ share: Double) -> String {
         share == 0 ? "0%" : Fmt.percent(share)
     }
 
-    private var modelsSection: some View {
+    private func modelsSection(_ models: [ModelCost]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
                 SectionHeader(title: L10n.tr("project.section.by_model"))
-                Text(L10n.tr("timerange.all.long"))
+                Text(range.longLabel)
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
             VStack(spacing: 0) {
-                if project.byModel.isEmpty {
+                if models.isEmpty {
                     Text(L10n.tr("overview.models.no_usage_range"))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(14)
                 }
-                ForEach(Array(project.byModel.enumerated()), id: \.element.id) { index, model in
+                ForEach(Array(models.enumerated()), id: \.element.id) { index, model in
                     if index > 0 {
                         Divider().padding(.leading, 14)
                     }

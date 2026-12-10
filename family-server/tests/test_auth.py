@@ -489,9 +489,35 @@ class TestFirebaseAuth(unittest.TestCase):
         self.assertIn(status2, (302, 303))
         self.assertEqual(headers2.get("Location"), "/login")
 
+    def test_session_of_email_removed_from_allowlist_is_revoked(self):
+        with db.get_connection(self.db_path) as conn:
+            sess_id = db.create_session(conn, "former@example.com")
+        cookie = {"Cookie": f"__Host-family_session={sess_id}"}
+
+        status, _, headers = self._dash_request("GET", "/", headers=cookie)
+        self.assertIn(status, (302, 303))
+        self.assertEqual(headers.get("Location"), "/login")
+        with db.get_connection(self.db_path) as conn:
+            self.assertIsNone(db.get_session(conn, sess_id))
+
+        with db.get_connection(self.db_path) as conn:
+            sess_id = db.create_session(conn, "former@example.com")
+        status, body, _ = self._dash_request(
+            "GET", "/login", headers={"Cookie": f"__Host-family_session={sess_id}"})
+        self.assertEqual(status, 200, "/login must not redirect a non-allowlisted session into the dashboard")
+
     # -----------------------------------------------------------------------
     # CSRF Protection Tests
     # -----------------------------------------------------------------------
+
+    def test_csrf_failure_log_omits_untrusted_headers(self):
+        with self.assertLogs("family_server.dashboard", level="WARNING") as logs:
+            status, _, _ = self._dash_request(
+                "POST", "/auth/session", data=b"{}",
+                headers={"Origin": "https://attacker.example/marker", "Sec-Fetch-Site": "untrusted-marker"},
+            )
+        self.assertEqual(status, 403)
+        self.assertNotIn("marker", " ".join(logs.output))
 
     def test_csrf_protection_on_dashboard_posts(self):
         token = self._create_token()
@@ -660,3 +686,14 @@ class TestFirebaseAuth(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestJWKLogging(unittest.TestCase):
+    def test_unknown_key_id_is_not_logged(self):
+        from family_server.auth import JWKManager
+        manager = JWKManager()
+        manager._cache = {'known': (1, 1)}
+        manager._expires_at = float('inf')
+        manager._fetch_keys = lambda now: None
+        with self.assertLogs('family_server.auth', level='INFO') as logs:
+            manager.get_jwk('private-token-value')
+        self.assertNotIn('private-token-value', '\n'.join(logs.output))

@@ -3,6 +3,7 @@ import Foundation
 public enum Fmt {
     /// 金额：0 < v < 0.01 显示 "<$0.01"，其余两位小数并带千分位。
     public static func money(_ v: Double, currency: String = "USD") -> String {
+        guard v.isFinite else { return "—" }
         let symbol = currency.uppercased() == "USD" ? "$" : currency.uppercased() + " "
         if v > 0 && v < 0.01 { return "<\(symbol)0.01" }
         if v < 0 && v > -0.01 { return "-<\(symbol)0.01" }
@@ -21,6 +22,7 @@ public enum Fmt {
 
     /// 菜单栏金额：< 100 两位小数（如 `<$0.01`、`$12.34`）；100..<10,000 不带小数并带千分位（`$3,057`）；>= 10,000 紧凑 K/M 一位小数并去尾部 `.0`（`$12.3K`、`$10K`、`$1.2M`）。
     public static func menuBarMoney(_ v: Double, currency: String = "USD") -> String {
+        guard v.isFinite else { return "—" }
         let mag = abs(v)
         let symbol = currency.uppercased() == "USD" ? "$" : currency.uppercased() + " "
         let sign = v < 0 ? "-" : ""
@@ -122,6 +124,23 @@ public enum Fmt {
         }
     }
 
+    /// credits：按 credits 计费的 agent 消耗的点数。带千分位，最多两位小数（去尾零）；0 < |v| < 0.01 显示「<0.01」。
+    public static func credits(_ v: Double) -> String {
+        let mag = abs(v)
+        if mag > 0 && mag < 0.01 { return (v < 0 ? "-" : "") + "<0.01" }
+        let f = NumberFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.numberStyle = .decimal
+        f.usesGroupingSeparator = true
+        f.groupingSeparator = ","
+        f.groupingSize = 3
+        f.minimumFractionDigits = 0
+        f.maximumFractionDigits = 2
+        f.roundingMode = .halfUp
+        let body = f.string(from: NSNumber(value: mag)) ?? String(format: "%.2f", mag)
+        return (v < 0 ? "-" : "") + body
+    }
+
     /// 统一金额与 token 格式化："$12.34 · 1.2亿 token"。
     public static func costAndTokens(cost: Double, tokens: Int, currency: String = "USD", language: String? = nil) -> String {
         let lang = language ?? L10n.currentLanguage
@@ -166,6 +185,7 @@ public enum Fmt {
     }
 
     public static func percent(_ share: Double) -> String {
+        guard share.isFinite else { return "—" }
         let p = share * 100
         if p >= 99.95 { return "100%" }
         if p < 1 { return String(format: "%.1f%%", p) }
@@ -279,9 +299,9 @@ public enum MenuBarText {
         return "\(amount) · \(suffix)"
     }
 
-    /// 菜单栏文本（Token）：Token 优先，固定窗口显示后缀（如 `23.5B · 30d`）；其他范围无后缀。
+    /// 菜单栏文本（Token）：数字带 `tok` 单位，固定窗口显示后缀（如 `23.5B tok · 30d`）；其他范围无后缀。
     public static func make(tokens: Int, range: TimeRange, language: String? = nil) -> String {
-        let formatted = language.map { Fmt.tokens(tokens, language: $0) } ?? Fmt.tokens(tokens)
+        let formatted = (language.map { Fmt.tokens(tokens, language: $0) } ?? Fmt.tokens(tokens)) + " tok"
         guard let suffix = range.menuBarSuffix, !suffix.isEmpty else {
             return formatted
         }

@@ -26,7 +26,7 @@ public sealed record ShareSummary(
         double Cost,
         Subscription? Subscription,
         double? Multiplier,
-        int SessionCount,
+        long SessionCount,
         IReadOnlyList<AgentProjectShare> ProjectShares);
 
     public sealed record ProjectShare(string Name, double Cost, double Share);
@@ -35,7 +35,7 @@ public sealed record ShareSummary(
         long Tokens,
         double Cost,
         int AgentsCount,
-        int Sessions,
+        long Sessions,
         long Input,
         long Output,
         long CacheRead,
@@ -74,7 +74,8 @@ public sealed record ShareSummary(
             var (cost, tokens) = filtered.Spec.InRangeCostAndTokens(session);
             agentCost[session.Agent] = agentCost.GetValueOrDefault(session.Agent) + cost;
             agentTokens[session.Agent] = agentTokens.GetValueOrDefault(session.Agent) + tokens;
-            RememberLabel(labels, session.Agent, session.Label);
+            // 会话的 Label 可能是来源名（如 Antigravity 的 "agy" / "Antigravity App"），agent 行优先用 agent 的显示名
+            RememberLabel(labels, session.Agent, AgentColors.DefaultLabels.GetValueOrDefault(session.Agent) ?? session.Label);
         }
 
         var active = agentTokens.Keys
@@ -86,6 +87,12 @@ public sealed record ShareSummary(
 
         var exact = ExactBreakdowns(report);
         var sessionsByAgent = InRangeSessions(filtered);
+        var projectSessionCounts = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var project in filtered.Projects)
+        {
+            foreach (var session in project.SessionsDetail)
+                projectSessionCounts[session.Agent] = projectSessionCounts.GetValueOrDefault(session.Agent) + 1;
+        }
         var cycle = SubscriptionValue.CycleUsageOf(report, moment);
 
         var rows = new List<AgentRow>(active.Count);
@@ -130,9 +137,7 @@ public sealed record ShareSummary(
                 }
             }
 
-            var sessionCount = filtered.Projects
-                .SelectMany(project => project.SessionsDetail)
-                .Count(session => session.Agent == agent);
+            var sessionCount = projectSessionCounts.GetValueOrDefault(agent);
 
             rows.Add(new AgentRow(
                 agent,
@@ -155,7 +160,7 @@ public sealed record ShareSummary(
             projectCosts[project.Id] = (project.Project.Name, previous.Cost + project.Cost);
         }
 
-        var denom = Math.Max(1, filtered.Cost);
+        var denom = filtered.Cost > 0 ? filtered.Cost : 1;
         var top = projectCosts.Values
             .OrderByDescending(project => project.Cost)
             .Take(5)

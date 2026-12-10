@@ -36,7 +36,8 @@ def init_db(db_path: str) -> None:
                 member_id INTEGER NOT NULL REFERENCES members(id),
                 token_sha256 TEXT UNIQUE NOT NULL,
                 created_at TEXT NOT NULL,
-                revoked_at TEXT
+                revoked_at TEXT,
+                origin_member_id INTEGER
             );
 
             CREATE INDEX IF NOT EXISTS idx_member_tokens_member ON member_tokens(member_id);
@@ -96,6 +97,18 @@ def init_db(db_path: str) -> None:
             FROM members
             """
         )
+        # Idempotent migration: the member a token was issued to, kept across merges.
+        token_cols = {row["name"] for row in conn.execute("PRAGMA table_info(member_tokens)").fetchall()}
+        if "origin_member_id" not in token_cols:
+            conn.execute("ALTER TABLE member_tokens ADD COLUMN origin_member_id INTEGER")
+        conn.execute(
+            """
+            UPDATE member_tokens SET origin_member_id = COALESCE(
+                (SELECT m.id FROM members m WHERE m.token_sha256 = member_tokens.token_sha256),
+                member_id)
+            WHERE origin_member_id IS NULL
+            """
+        )
         conn.commit()
 
 
@@ -133,8 +146,9 @@ def add_member(conn: sqlite3.Connection, name: str) -> Tuple[str, int]:
     )
     member_id = cur.lastrowid
     cur.execute(
-        "INSERT INTO member_tokens (member_id, token_sha256, created_at, revoked_at) VALUES (?, ?, ?, NULL)",
-        (member_id, token_sha256, created_at),
+        "INSERT INTO member_tokens (member_id, token_sha256, created_at, revoked_at, origin_member_id) "
+        "VALUES (?, ?, ?, NULL, ?)",
+        (member_id, token_sha256, created_at, member_id),
     )
     conn.commit()
     return token, member_id
@@ -199,16 +213,26 @@ def list_members(conn: sqlite3.Connection, include_merged: bool = True) -> List[
 
 
 def revoke_member(conn: sqlite3.Connection, name: str) -> bool:
-    """Revoke a member and all of its active tokens by name. Returns True if revoked, False if already revoked."""
+    """Revoke a member and all of its active tokens by name. Returns True if revoked, False if already revoked.
+
+    For a merged member, revokes the tokens issued to it that the merge moved to the target.
+    """
     name = name.strip()
     cur = conn.cursor()
-    cur.execute("SELECT id, revoked_at FROM members WHERE name = ?", (name,))
+    cur.execute("SELECT id, revoked_at, merged_into FROM members WHERE name = ?", (name,))
     row = cur.fetchone()
     if not row:
         raise ValueError(f"Member '{name}' not found.")
 
     if row["revoked_at"] is not None:
-        return False
+        if row["merged_into"] is None:
+            return False
+        cur.execute(
+            "UPDATE member_tokens SET revoked_at = ? WHERE origin_member_id = ? AND revoked_at IS NULL",
+            (datetime.now(timezone.utc).isoformat(), row["id"]),
+        )
+        conn.commit()
+        return cur.rowcount > 0
 
     revoked_at = datetime.now(timezone.utc).isoformat()
     cur.execute("UPDATE members SET revoked_at = ? WHERE id = ?", (revoked_at, row["id"]))
@@ -244,8 +268,9 @@ def rotate_member_token(conn: sqlite3.Connection, member_id: int) -> str:
             (now_iso, member_id),
         )
         cur.execute(
-            "INSERT INTO member_tokens (member_id, token_sha256, created_at, revoked_at) VALUES (?, ?, ?, NULL)",
-            (member_id, new_hash, now_iso),
+            "INSERT INTO member_tokens (member_id, token_sha256, created_at, revoked_at, origin_member_id) "
+            "VALUES (?, ?, ?, NULL, ?)",
+            (member_id, new_hash, now_iso, member_id),
         )
         conn.commit()
     except Exception:
@@ -299,32 +324,33 @@ def merge_members(conn: sqlite3.Connection, from_id: int, into_id: int) -> Dict[
     if from_id == into_id:
         raise ValueError("Cannot merge a member into itself.")
 
-    cur = conn.cursor()
-    cur.execute("SELECT id, name, revoked_at, merged_into FROM members WHERE id = ?", (from_id,))
-    from_row = cur.fetchone()
-    if not from_row:
-        raise ValueError(f"Source member ID {from_id} not found.")
-
-    cur.execute("SELECT id, name, revoked_at, merged_into FROM members WHERE id = ?", (into_id,))
-    into_row = cur.fetchone()
-    if not into_row:
-        raise ValueError(f"Target member ID {into_id} not found.")
-
-    if from_row["merged_into"] is not None:
-        raise ValueError(f"Member '{from_row['name']}' is already merged.")
-    if from_row["revoked_at"] is not None:
-        raise ValueError(f"Member '{from_row['name']}' is already revoked.")
-    if into_row["merged_into"] is not None:
-        raise ValueError(f"Target member '{into_row['name']}' is already merged.")
-    if into_row["revoked_at"] is not None:
-        raise ValueError(f"Target member '{into_row['name']}' is already revoked.")
-
-    now_iso = datetime.now(timezone.utc).isoformat()
-    legacy_dev_id = f"legacy:{from_id}"
-
     try:
         if not conn.in_transaction:
-            conn.execute("BEGIN")
+            conn.execute("BEGIN IMMEDIATE")
+        else:
+            # Acquire a write lock before reading even in a caller's transaction.
+            conn.execute("UPDATE members SET id = id WHERE 0")
+        cur = conn.cursor()
+        cur.execute("SELECT id, name, revoked_at, merged_into FROM members WHERE id = ?", (from_id,))
+        from_row = cur.fetchone()
+        if not from_row:
+            raise ValueError(f"Source member ID {from_id} not found.")
+
+        cur.execute("SELECT id, name, revoked_at, merged_into FROM members WHERE id = ?", (into_id,))
+        into_row = cur.fetchone()
+        if not into_row:
+            raise ValueError(f"Target member ID {into_id} not found.")
+
+        if from_row["merged_into"] is not None:
+            raise ValueError(f"Member '{from_row['name']}' is already merged.")
+        if from_row["revoked_at"] is not None:
+            raise ValueError(f"Member '{from_row['name']}' is already revoked.")
+        if into_row["merged_into"] is not None:
+            raise ValueError(f"Target member '{into_row['name']}' is already merged.")
+        if into_row["revoked_at"] is not None:
+            raise ValueError(f"Target member '{into_row['name']}' is already revoked.")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        legacy_dev_id = f"legacy:{from_id}"
 
         cur.execute(
             "UPDATE member_tokens SET member_id = ? WHERE member_id = ? AND revoked_at IS NULL",
@@ -404,14 +430,14 @@ def get_member_latest_reports_by_device(conn: sqlite3.Connection, member_id: int
     cur.execute(
         "SELECT r.id, r.member_id, r.received_at, r.generated_at, r.payload_json, r.device_id, r.device_name "
         "FROM reports r "
-        "WHERE r.member_id = ? "
-        "AND r.id = ("
-        "    SELECT r2.id FROM reports r2 "
-        "    WHERE r2.member_id = r.member_id AND r2.device_id = r.device_id "
-        "    ORDER BY r2.received_at DESC, r2.id DESC LIMIT 1"
+        "WHERE r.id IN ("
+        "    SELECT (SELECT r2.id FROM reports r2 "
+        "            WHERE r2.member_id = ? AND r2.device_id = devices.device_id "
+        "            ORDER BY r2.received_at DESC, r2.id DESC LIMIT 1) "
+        "    FROM (SELECT DISTINCT device_id FROM reports WHERE member_id = ?) AS devices"
         ") "
         "ORDER BY r.received_at DESC, r.id DESC",
-        (member_id,),
+        (member_id, member_id),
     )
     return [dict(r) for r in cur.fetchall()]
 
@@ -429,10 +455,25 @@ def get_all_latest_reports(conn: sqlite3.Connection) -> List[Dict]:
 def get_all_latest_device_reports(conn: sqlite3.Connection) -> List[Dict]:
     """Fetch the latest report per device for all non-merged members."""
     members = list_members(conn, include_merged=False)
-    return [
-        {"member": m, "reports": get_member_latest_reports_by_device(conn, m["id"])}
-        for m in members
-    ]
+    latest_by_member = {m["id"]: [] for m in members}
+    rows = conn.execute(
+        "WITH devices AS ("
+        "    SELECT DISTINCT r.member_id, r.device_id FROM reports r "
+        "    JOIN members m ON m.id = r.member_id WHERE m.merged_into IS NULL"
+        ") "
+        "SELECT r.id, r.member_id, r.received_at, r.generated_at, r.payload_json, r.device_id, r.device_name "
+        "FROM devices d JOIN reports r ON r.id = ("
+        "    SELECT r2.id FROM reports r2 "
+        "    WHERE r2.member_id = d.member_id AND r2.device_id = d.device_id "
+        "    ORDER BY r2.received_at DESC, r2.id DESC LIMIT 1"
+        ") "
+        "ORDER BY r.received_at DESC, r.id DESC"
+    )
+    for row in rows:
+        reports = latest_by_member.get(row["member_id"])
+        if reports is not None:
+            reports.append(dict(row))
+    return [{"member": m, "reports": latest_by_member[m["id"]]} for m in members]
 
 
 def list_member_devices(conn: sqlite3.Connection, member_name: str) -> List[Dict]:

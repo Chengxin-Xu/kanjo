@@ -51,7 +51,9 @@ public struct UsageReport: Codable, Equatable {
         costNote = try c.decode(String.self, forKey: .costNote)
         config = try c.decodeIfPresent(ReportConfig.self, forKey: .config)
             ?? ReportConfig(dominantThreshold: 0.8)
-        quotaWindows = try c.decodeIfPresent([String: QuotaWindow].self, forKey: .quotaWindows)
+        // 逐条宽松解码：某个 agent 的条目坏了（如 weekly_resets_at 为 null）只丢这一条，不拒整份报告。
+        quotaWindows = try c.decodeIfPresent([String: LossyDecoded<QuotaWindow>].self, forKey: .quotaWindows)?
+            .compactMapValues(\.value)
         subscriptions = try c.decodeIfPresent([String: Subscription].self, forKey: .subscriptions)
         antigravityAccounts = try c.decodeIfPresent(AntigravityAccounts.self, forKey: .antigravityAccounts)
         totals = try c.decode(Aggregate.self, forKey: .totals)
@@ -156,6 +158,20 @@ public struct QuotaWindow: Codable, Equatable {
         case extraWindows = "extra_windows"
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        weeklyResetsAt = try c.decode(String.self, forKey: .weeklyResetsAt)
+        weeklyWindowHours = try c.decode(Int.self, forKey: .weeklyWindowHours)
+        weeklyUsedPercent = try c.decodeIfPresent(Double.self, forKey: .weeklyUsedPercent)
+        fiveHourResetsAt = try c.decodeIfPresent(String.self, forKey: .fiveHourResetsAt)
+        fiveHourWindowHours = try c.decodeIfPresent(Int.self, forKey: .fiveHourWindowHours)
+        fiveHourUsedPercent = try c.decodeIfPresent(Double.self, forKey: .fiveHourUsedPercent)
+        source = try c.decode(String.self, forKey: .source)
+        // 附加窗口同样逐条宽松：坏的一条跳过，主窗口照常可用。
+        extraWindows = try c.decodeIfPresent([LossyDecoded<ExtraQuotaWindow>].self, forKey: .extraWindows)?
+            .compactMap(\.value)
+    }
+
     public init(weeklyResetsAt: String, weeklyWindowHours: Int = 168, weeklyUsedPercent: Double? = nil,
                 fiveHourResetsAt: String? = nil, fiveHourWindowHours: Int? = nil, fiveHourUsedPercent: Double? = nil,
                 source: String = "tokei", extraWindows: [ExtraQuotaWindow]? = nil) {
@@ -167,6 +183,22 @@ public struct QuotaWindow: Codable, Equatable {
         self.fiveHourUsedPercent = fiveHourUsedPercent
         self.source = source
         self.extraWindows = extraWindows
+    }
+}
+
+/// 解码失败时得到 nil 而不是抛错，用于集合里逐条容错。
+struct LossyDecoded<Value: Decodable>: Decodable {
+    let value: Value?
+
+    init(from decoder: Decoder) throws {
+        do {
+            value = try Value(from: decoder)
+        } catch {
+            #if DEBUG
+            print("KanjoCore: skipped undecodable \(Value.self) at \(decoder.codingPath.map(\.stringValue).joined(separator: ".")): \(error)")
+            #endif
+            value = nil
+        }
     }
 }
 
@@ -438,6 +470,8 @@ public struct Tokens: Codable, Equatable {
 
 public struct Aggregate: Codable, Equatable {
     public var cost: Double
+    /// 按 credits 计费的 agent（Qoder、WorkBuddy、Trae）消耗的 credits；其余 agent 为 0。旧数据没有这个字段。
+    public var credits: Double = 0
     public var tokens: Tokens
     public var sessions: Int
     /// 只有 totals 带：去重后的真实会话数。拆分会话在 sessions 里按项目各算 1。
@@ -446,10 +480,21 @@ public struct Aggregate: Codable, Equatable {
     public var lastActive: String?
 
     enum CodingKeys: String, CodingKey {
-        case cost, tokens, sessions
+        case cost, credits, tokens, sessions
         case uniqueSessions = "unique_sessions"
         case firstActive = "first_active"
         case lastActive = "last_active"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cost = try c.decode(Double.self, forKey: .cost)
+        credits = try c.decodeIfPresent(Double.self, forKey: .credits) ?? 0
+        tokens = try c.decode(Tokens.self, forKey: .tokens)
+        sessions = try c.decode(Int.self, forKey: .sessions)
+        uniqueSessions = try c.decodeIfPresent(Int.self, forKey: .uniqueSessions)
+        firstActive = try c.decodeIfPresent(String.self, forKey: .firstActive)
+        lastActive = try c.decodeIfPresent(String.self, forKey: .lastActive)
     }
 }
 
@@ -461,6 +506,8 @@ public struct Project: Codable, Equatable, Identifiable {
     public var pathMissing: Bool
 
     public var cost: Double
+    /// 项目内按 credits 计费的 agent 消耗的 credits；旧数据没有这个字段。
+    public var credits: Double = 0
     public var tokens: Tokens
     public var sessions: Int
     public var firstActive: String?
@@ -468,6 +515,7 @@ public struct Project: Codable, Equatable, Identifiable {
 
     public var byAgent: [AgentCost]
     public var byModel: [ModelCost]
+    public var byModelByDay: [ModelDayCost]? = nil
     public var byDay: [DayCost]
     public var byBranch: [BranchCost]
     public var sessionsDetail: [Session]
@@ -475,18 +523,20 @@ public struct Project: Codable, Equatable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, name, remote, paths
         case pathMissing = "path_missing"
-        case cost, tokens, sessions
+        case cost, credits, tokens, sessions
         case firstActive = "first_active"
         case lastActive = "last_active"
         case byAgent = "by_agent"
         case byModel = "by_model"
+        case byModelByDay = "by_model_by_day"
         case byDay = "by_day"
         case byBranch = "by_branch"
         case sessionsDetail = "sessions_detail"
     }
 
     public init(id: String, name: String, remote: String?, paths: [String], pathMissing: Bool,
-                cost: Double, tokens: Tokens, sessions: Int, firstActive: String? = nil, lastActive: String? = nil,
+                cost: Double, credits: Double = 0, tokens: Tokens, sessions: Int,
+                firstActive: String? = nil, lastActive: String? = nil,
                 byAgent: [AgentCost], byModel: [ModelCost], byDay: [DayCost],
                 byBranch: [BranchCost], sessionsDetail: [Session]) {
         self.id = id
@@ -495,6 +545,7 @@ public struct Project: Codable, Equatable, Identifiable {
         self.paths = paths
         self.pathMissing = pathMissing
         self.cost = cost
+        self.credits = credits
         self.tokens = tokens
         self.sessions = sessions
         self.firstActive = firstActive
@@ -514,12 +565,14 @@ public struct Project: Codable, Equatable, Identifiable {
         paths = try c.decodeIfPresent([String].self, forKey: .paths) ?? []
         pathMissing = try c.decodeIfPresent(Bool.self, forKey: .pathMissing) ?? false
         cost = try c.decode(Double.self, forKey: .cost)
+        credits = try c.decodeIfPresent(Double.self, forKey: .credits) ?? 0
         tokens = try c.decode(Tokens.self, forKey: .tokens)
         sessions = try c.decode(Int.self, forKey: .sessions)
         firstActive = try c.decodeIfPresent(String.self, forKey: .firstActive)
         lastActive = try c.decodeIfPresent(String.self, forKey: .lastActive)
         byAgent = try c.decode([AgentCost].self, forKey: .byAgent)
         byModel = try c.decode([ModelCost].self, forKey: .byModel)
+        byModelByDay = try c.decodeIfPresent([ModelDayCost].self, forKey: .byModelByDay)
         byDay = try c.decode([DayCost].self, forKey: .byDay)
         byBranch = try c.decodeIfPresent([BranchCost].self, forKey: .byBranch) ?? []
         sessionsDetail = try c.decodeIfPresent([Session].self, forKey: .sessionsDetail) ?? []
@@ -530,25 +583,65 @@ public struct AgentCost: Codable, Equatable, Identifiable {
     public var agent: String
     public var label: String
     public var cost: Double
+    public var credits: Double = 0
     public var tokens: Tokens
     public var sessions: Int
     public var id: String { agent }
+
+    enum CodingKeys: String, CodingKey {
+        case agent, label, cost, credits, tokens, sessions
+    }
+
+    public init(agent: String, label: String, cost: Double, credits: Double = 0, tokens: Tokens, sessions: Int) {
+        self.agent = agent
+        self.label = label
+        self.cost = cost
+        self.credits = credits
+        self.tokens = tokens
+        self.sessions = sessions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        agent = try c.decode(String.self, forKey: .agent)
+        label = try c.decode(String.self, forKey: .label)
+        cost = try c.decode(Double.self, forKey: .cost)
+        credits = try c.decodeIfPresent(Double.self, forKey: .credits) ?? 0
+        tokens = try c.decode(Tokens.self, forKey: .tokens)
+        sessions = try c.decode(Int.self, forKey: .sessions)
+    }
 }
 
 public struct ModelCost: Codable, Equatable, Identifiable {
     public var model: String
     public var agent: String
     public var cost: Double
+    public var credits: Double = 0
     public var tokens: Tokens
     public var estimated: Bool
     public var id: String { agent + "/" + model }
 
-    public init(model: String, agent: String, cost: Double, tokens: Tokens, estimated: Bool = false) {
+    enum CodingKeys: String, CodingKey {
+        case model, agent, cost, credits, tokens, estimated
+    }
+
+    public init(model: String, agent: String, cost: Double, credits: Double = 0, tokens: Tokens, estimated: Bool = false) {
         self.model = model
         self.agent = agent
         self.cost = cost
+        self.credits = credits
         self.tokens = tokens
         self.estimated = estimated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        model = try c.decode(String.self, forKey: .model)
+        agent = try c.decode(String.self, forKey: .agent)
+        cost = try c.decode(Double.self, forKey: .cost)
+        credits = try c.decodeIfPresent(Double.self, forKey: .credits) ?? 0
+        tokens = try c.decode(Tokens.self, forKey: .tokens)
+        estimated = try c.decodeIfPresent(Bool.self, forKey: .estimated) ?? false
     }
 }
 
@@ -556,14 +649,72 @@ public struct DayCost: Codable, Equatable, Identifiable {
     public var day: String      // YYYY-MM-DD，本地时区
     public var cost: Double
     public var tokens: Int      // total
+    public var credits: Double = 0            // 当天消耗的 credits；旧数据没有这个字段
     public var byAgent: [String: Double]? = nil   // 当天各 agent 的 cost；旧数据没有这个字段
     public var byAgentTokens: [String: Int]? = nil  // 当天各 agent 的 tokens.total；旧数据没有这个字段
     public var id: String { day }
 
     enum CodingKeys: String, CodingKey {
-        case day, cost, tokens
+        case day, cost, tokens, credits
         case byAgent = "by_agent"
         case byAgentTokens = "by_agent_tokens"
+    }
+
+    public init(day: String, cost: Double, tokens: Int, credits: Double = 0,
+                byAgent: [String: Double]? = nil, byAgentTokens: [String: Int]? = nil) {
+        self.day = day
+        self.cost = cost
+        self.tokens = tokens
+        self.credits = credits
+        self.byAgent = byAgent
+        self.byAgentTokens = byAgentTokens
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        day = try c.decode(String.self, forKey: .day)
+        cost = try c.decode(Double.self, forKey: .cost)
+        tokens = try c.decode(Int.self, forKey: .tokens)
+        credits = try c.decodeIfPresent(Double.self, forKey: .credits) ?? 0
+        byAgent = try c.decodeIfPresent([String: Double].self, forKey: .byAgent)
+        byAgentTokens = try c.decodeIfPresent([String: Int].self, forKey: .byAgentTokens)
+    }
+}
+
+public struct ModelDayCost: Codable, Equatable {
+    public var day: String
+    public var model: String
+    public var agent: String
+    public var cost: Double
+    /// 只有按 credits 计费的 agent 才有；旧数据和其他 agent 没有这个字段。
+    public var credits: Double = 0
+    public var tokens: Tokens
+    public var estimated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case day, model, agent, cost, credits, tokens, estimated
+    }
+
+    public init(day: String, model: String, agent: String, cost: Double, credits: Double = 0,
+                tokens: Tokens, estimated: Bool) {
+        self.day = day
+        self.model = model
+        self.agent = agent
+        self.cost = cost
+        self.credits = credits
+        self.tokens = tokens
+        self.estimated = estimated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        day = try c.decode(String.self, forKey: .day)
+        model = try c.decode(String.self, forKey: .model)
+        agent = try c.decode(String.self, forKey: .agent)
+        cost = try c.decode(Double.self, forKey: .cost)
+        credits = try c.decodeIfPresent(Double.self, forKey: .credits) ?? 0
+        tokens = try c.decode(Tokens.self, forKey: .tokens)
+        estimated = try c.decode(Bool.self, forKey: .estimated)
     }
 }
 
@@ -584,6 +735,7 @@ public struct Session: Codable, Equatable, Identifiable {
     public var branch: String?
     public var models: [String]
     public var cost: Double
+    public var credits: Double = 0
     public var tokens: Tokens
     public var share: Double
     public var attribution: String
@@ -592,7 +744,7 @@ public struct Session: Codable, Equatable, Identifiable {
     public var byDay: [DayCost]? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, agent, label, started, ended, cwd, branch, models, cost, tokens, share, attribution, subagents, title
+        case id, agent, label, started, ended, cwd, branch, models, cost, credits, tokens, share, attribution, subagents, title
         case byDay = "by_day"
     }
 
@@ -606,6 +758,7 @@ public struct Session: Codable, Equatable, Identifiable {
         branch: String? = nil,
         models: [String] = [],
         cost: Double,
+        credits: Double = 0,
         tokens: Tokens,
         share: Double,
         attribution: String,
@@ -622,6 +775,7 @@ public struct Session: Codable, Equatable, Identifiable {
         self.branch = branch
         self.models = models
         self.cost = cost
+        self.credits = credits
         self.tokens = tokens
         self.share = share
         self.attribution = attribution
@@ -638,6 +792,7 @@ public struct Session: Codable, Equatable, Identifiable {
         started = try c.decode(String.self, forKey: .started)
         ended = try c.decode(String.self, forKey: .ended)
         cost = try c.decode(Double.self, forKey: .cost)
+        credits = try c.decodeIfPresent(Double.self, forKey: .credits) ?? 0
         tokens = try c.decode(Tokens.self, forKey: .tokens)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? "\(agent)@\(started)"
         label = try c.decodeIfPresent(String.self, forKey: .label) ?? AgentColors.label(for: agent)
@@ -658,22 +813,26 @@ public struct Session: Codable, Equatable, Identifiable {
 /// unattributed / excluded：Aggregate 外加 sessions_detail。
 public struct SessionBucket: Codable, Equatable {
     public var cost: Double
+    public var credits: Double = 0
     public var tokens: Tokens
     public var sessions: Int
     public var firstActive: String?
     public var lastActive: String?
     public var sessionsDetail: [Session]
+    public var byModelByDay: [ModelDayCost]? = nil
 
     enum CodingKeys: String, CodingKey {
-        case cost, tokens, sessions
+        case cost, credits, tokens, sessions
         case firstActive = "first_active"
         case lastActive = "last_active"
         case sessionsDetail = "sessions_detail"
+        case byModelByDay = "by_model_by_day"
     }
 
-    public init(cost: Double, tokens: Tokens, sessions: Int, firstActive: String? = nil,
+    public init(cost: Double, credits: Double = 0, tokens: Tokens, sessions: Int, firstActive: String? = nil,
                 lastActive: String? = nil, sessionsDetail: [Session]) {
         self.cost = cost
+        self.credits = credits
         self.tokens = tokens
         self.sessions = sessions
         self.firstActive = firstActive
@@ -684,11 +843,13 @@ public struct SessionBucket: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         cost = try c.decode(Double.self, forKey: .cost)
+        credits = try c.decodeIfPresent(Double.self, forKey: .credits) ?? 0
         tokens = try c.decode(Tokens.self, forKey: .tokens)
         sessions = try c.decode(Int.self, forKey: .sessions)
         firstActive = try c.decodeIfPresent(String.self, forKey: .firstActive)
         lastActive = try c.decodeIfPresent(String.self, forKey: .lastActive)
         sessionsDetail = try c.decodeIfPresent([Session].self, forKey: .sessionsDetail) ?? []
+        byModelByDay = try c.decodeIfPresent([ModelDayCost].self, forKey: .byModelByDay)
     }
 }
 

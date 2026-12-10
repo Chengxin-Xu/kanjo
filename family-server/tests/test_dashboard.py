@@ -63,12 +63,48 @@ class TestDashboard(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8")
 
+    def test_stored_labels_and_model_names_are_escaped(self):
+        attack = "<img src=x onerror=alert(1)>"
+        report = copy.deepcopy(self.fixture_data)
+        report["member_label"] = attack
+        report["summary"]["all_time"]["top_models"][0]["model"] = attack
+        with db.get_connection(self.db_path) as conn:
+            _, member = db.add_member(conn, attack)
+            db.insert_report(conn, member, report["generated_at"], json.dumps(report))
+        status, html = self._dash_request("/")
+        self.assertEqual(status, 200)
+        self.assertNotIn(attack, html)
+        self.assertGreaterEqual(html.count("&lt;img src=x onerror=alert(1)&gt;"), 3)
+
     def test_dashboard_empty_state(self):
         status, html = self._dash_request("/")
         self.assertEqual(status, 200)
         self.assertIn("家庭用量汇总", html)
         self.assertIn("尚未添加任何成员", html)
         self.assertIn("按公开 API 价格折算，不是实际支出", html)
+
+    def test_aggregate_cache_tracks_report_and_member_changes(self):
+        from unittest.mock import patch
+        from family_server import dashboard
+
+        dashboard._cached_dashboard_merge.cache_clear()
+        with db.get_connection(self.db_path) as conn:
+            _, member = db.add_member(conn, "Alice")
+            raw = json.dumps(self.fixture_data)
+            db.insert_report(conn, member, "2026-01-01", raw, received_at="2026-01-01")
+        with patch.object(dashboard, "merge_member_reports", wraps=dashboard.merge_member_reports) as merge:
+            first = dashboard.generate_dashboard_html(self.db_path)
+            self.assertEqual(first, dashboard.generate_dashboard_html(self.db_path))
+            self.assertEqual(merge.call_count, 1)
+            with db.get_connection(self.db_path) as conn:
+                db.insert_report(conn, member, "2026-01-02", raw, received_at="2026-01-02")
+            dashboard.generate_dashboard_html(self.db_path)
+            self.assertEqual(merge.call_count, 2)
+            with db.get_connection(self.db_path) as conn:
+                conn.execute("UPDATE members SET name = 'Alicia' WHERE id = ?", (member,))
+                conn.commit()
+            self.assertIn("Alicia", dashboard.generate_dashboard_html(self.db_path))
+            self.assertEqual(merge.call_count, 3)
 
     def test_dashboard_healthz_and_404(self):
         status, body = self._dash_request("/healthz")
@@ -119,7 +155,7 @@ class TestDashboard(unittest.TestCase):
         from zoneinfo import ZoneInfo
         reset_dt = datetime.strptime(reset, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
         local = reset_dt.astimezone(ZoneInfo("America/Toronto")).strftime("%Y-%m-%d %H:%M")
-        self.assertIn("重置：" + local, html)
+        self.assertIn('<span class="cd-at">' + local, html)
 
     def test_dashboard_renders_with_fixture_report(self):
         # Add members and reports
@@ -134,7 +170,8 @@ class TestDashboard(unittest.TestCase):
                 received_at=now_iso,
             )
 
-        status, html = self._dash_request("/")
+        # The fixture's usage is dated before this week, so look at the "all" range.
+        status, html = self._dash_request("/?range=all")
         self.assertEqual(status, 200)
 
         # 1. Quota pool section
@@ -144,19 +181,17 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("数据来自 Alice 的最新上报", html)
         self.assertIn("本额度周", html)
 
-        # 2. Who used the quota pool
-        self.assertIn("本周期谁用掉了额度池", html)
+        # 2. Ranking table
+        self.assertIn("成员排行", html)
         self.assertIn("Alice", html)
 
-        # 3. 30-day SVG bar chart
+        # 3. Trend SVG bar chart
         self.assertIn("<svg", html)
         self.assertIn("class=\"chart-svg\"", html)
         self.assertIn("<rect", html)
 
-        # 4. Member card
-        self.assertIn("本周期", html)
-        self.assertIn("上周期", html)
-        self.assertIn("剩余天数", html)
+        # 4. Model breakdown (ranking row detail and analysis)
+        self.assertIn("模型排行", html)
         self.assertIn("gemini-3.8-pro", html)
         self.assertIn("claude-opus-5.5", html)
 
@@ -187,7 +222,8 @@ class TestDashboard(unittest.TestCase):
                 received_at=now_iso,
             )
 
-        status, html = self._dash_request("/")
+        # The fixture's usage (and the hostile model name) is dated before this week.
+        status, html = self._dash_request("/?range=all")
         self.assertEqual(status, 200)
 
         # Must NOT contain raw unescaped HTML tags
@@ -201,7 +237,7 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("&lt;img src=x onerror=alert(2)&gt;", html)
 
     def test_dashboard_stale_indicator(self):
-        """Reports older than 24 hours must show stale badge."""
+        """Reports older than 2 hours must show stale badge."""
         with db.get_connection(self.db_path) as conn:
             _, m_fresh = db.add_member(conn, "FreshUser")
             _, m_stale = db.add_member(conn, "StaleUser")
@@ -228,7 +264,7 @@ class TestDashboard(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("badge-active", html)
         self.assertIn("badge-stale", html)
-        self.assertIn("未更新", html)
+        self.assertIn("超过 2 小时未上报", html)
 
     def test_dashboard_shows_scope_at_top_and_on_card(self):
         payload = copy.deepcopy(self.fixture_data)

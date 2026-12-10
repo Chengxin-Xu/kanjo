@@ -3,37 +3,53 @@ namespace Kanjo.Core;
 /// <summary>
 /// 模型聚合工具：纯函数，负责聚合报告或项目中的模型用量。
 /// - All 范围：直接从各项目的 by_model 汇总（精确值）；
-/// - 非 All 范围：仅从范围内的会话（SessionsDetail，已按范围过滤）汇总。
+/// - 非 All 范围：优先使用按日模型数据，旧报告回退到会话。
 /// </summary>
 public static class ModelAggregation
 {
+    /// <summary>
+    /// 单个项目在当前范围内的模型。All 范围直接用项目 by_model（精确值）；
+    /// 其余范围与全局「按模型」视图使用相同的聚合逻辑。
+    /// </summary>
+    public static IReadOnlyList<ModelCost> Aggregate(FilteredProject fp, RangeSpec spec)
+    {
+        if (spec.IsAll) return fp.Project.ByModel;
+        var empty = new FilteredBucket(0, 0, 0, RoList<Session>.Empty, null, null);
+        var single = new FilteredReport(spec, new RoList<FilteredProject>(new[] { fp }), empty, empty,
+            fp.Cost, fp.Tokens, fp.Sessions, fp.FirstActive, fp.LastActive);
+        return Aggregate(single);
+    }
+
     public static IReadOnlyList<ModelCost> Aggregate(FilteredReport report)
     {
         var map = new Dictionary<string, ModelCost>(StringComparer.Ordinal);
 
+        void Merge(ModelCost model)
+        {
+            map[model.Id] = map.TryGetValue(model.Id, out var existing)
+                ? existing with
+                {
+                    Cost = existing.Cost + model.Cost,
+                    Tokens = existing.Tokens + model.Tokens,
+                    Estimated = existing.Estimated || model.Estimated,
+                }
+                : model;
+        }
+
+        void MergeDays(RoList<ModelDayCost> rows)
+        {
+            foreach (var row in rows.Where(report.Spec.Includes))
+                Merge(row.Usage);
+        }
+
         if (report.Spec.IsAll)
         {
             foreach (var fp in report.Projects)
-            {
-                foreach (var m in fp.Project.ByModel)
-                {
-                    if (map.TryGetValue(m.Id, out var existing))
-                    {
-                        map[m.Id] = existing with
-                        {
-                            Cost = existing.Cost + m.Cost,
-                            Tokens = existing.Tokens + m.Tokens,
-                            Estimated = existing.Estimated || m.Estimated,
-                        };
-                    }
-                    else
-                    {
-                        map[m.Id] = m;
-                    }
-                }
-            }
+                foreach (var model in fp.Project.ByModel)
+                    Merge(model);
         }
-        else
+
+        // Keep session-based allocation for reports that predate daily model rows.
         {
             void ProcessGroup(IReadOnlyList<Session> sessions, double targetCost, long targetTokens)
             {
@@ -93,19 +109,7 @@ public static class ModelAggregation
                     if (count == 1)
                     {
                         var model = s.Models[0];
-                        var key = $"{s.Agent}/{model}";
-                        if (map.TryGetValue(key, out var existing))
-                        {
-                            map[key] = existing with
-                            {
-                                Cost = existing.Cost + sCost,
-                                Tokens = existing.Tokens + sScaledTokens,
-                            };
-                        }
-                        else
-                        {
-                            map[key] = new ModelCost(model, s.Agent, sCost, sScaledTokens, false);
-                        }
+                        Merge(new ModelCost(model, s.Agent, sCost, sScaledTokens, false));
                     }
                     else
                     {
@@ -137,28 +141,40 @@ public static class ModelAggregation
                             }
 
                             var shareTokens = new Tokens(splitInp, splitOut, splitCr, splitCw, splitTh, splitTotal);
-                            var key = $"{s.Agent}/{model}";
-                            if (map.TryGetValue(key, out var existing))
-                            {
-                                map[key] = existing with
-                                {
-                                    Cost = existing.Cost + shareCost,
-                                    Tokens = existing.Tokens + shareTokens,
-                                    Estimated = true,
-                                };
-                            }
-                            else
-                            {
-                                map[key] = new ModelCost(model, s.Agent, shareCost, shareTokens, true);
-                            }
+                            Merge(new ModelCost(model, s.Agent, shareCost, shareTokens, false)); // 「预估」只指价格未知，拆分会话不算
                         }
                     }
                 }
             }
 
-            foreach (var fp in report.Projects) ProcessGroup(fp.SessionsDetail, fp.Cost, fp.Tokens);
-            ProcessGroup(report.Unattributed.SessionsDetail, report.Unattributed.Cost, report.Unattributed.Tokens);
-            ProcessGroup(report.Excluded.SessionsDetail, report.Excluded.Cost, report.Excluded.Tokens);
+            foreach (var fp in report.Spec.IsAll ? [] : report.Projects)
+            {
+                if (fp.Project.ByModelByDay is { } rows)
+                {
+                    MergeDays(rows);
+                    continue;
+                }
+                // 按 (项目, agent) 分配：每个 agent 只分它自己在范围内的花费与 token；
+                // 没有范围内会话的 agent（或 ByAgent 缺失）留下的余量才按旧办法摊到项目全部会话上。
+                var restCost = fp.Cost;
+                var restTokens = fp.Tokens;
+                foreach (var a in fp.ByAgent)
+                {
+                    var own = fp.SessionsDetail.Where(s => s.Agent == a.Agent).ToList();
+                    if (own.Count == 0) continue;
+                    ProcessGroup(own, a.Cost, a.Tokens.Total);
+                    restCost -= a.Cost;
+                    restTokens -= a.Tokens.Total;
+                }
+                ProcessGroup(fp.SessionsDetail, restCost > 1e-9 ? restCost : 0, Math.Max(0, restTokens));
+            }
+            foreach (var bucket in new[] { report.Unattributed, report.Excluded })
+            {
+                if (bucket.ByModelByDay is { } rows)
+                    MergeDays(rows);
+                else
+                    ProcessGroup(bucket.SessionsDetail, bucket.Cost, bucket.Tokens);
+            }
         }
 
         // 按总 token 数降序排列；相等时按花费降序，再按模型名称升序。

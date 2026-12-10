@@ -29,6 +29,21 @@ public sealed class DecodingTests : KanjoTestCase
     }
 
     [Fact]
+    public void TestUtf8BomStillDecodes()
+    {
+        var raw = File.ReadAllBytes(FixturePath);
+        var withBom = new byte[raw.Length + 3];
+        withBom[0] = 0xEF;
+        withBom[1] = 0xBB;
+        withBom[2] = 0xBF;
+        raw.CopyTo(withBom, 3);
+
+        var report = ReportDecoder.Decode(withBom);
+        Assert.Equal(1, report.SchemaVersion);
+        Assert.Equal("USD", report.Currency);
+    }
+
+    [Fact]
     public void TestQuotaWindowUsageDecodes()
     {
         var q = Load().QuotaWindows!["claude"];
@@ -208,6 +223,25 @@ public sealed class DecodingTests : KanjoTestCase
     }
 
     [Fact]
+    public void TestQuotaWindowWithNullWeeklyResetIsSkipped()
+    {
+        var data = MutatedFixture(o => o["quota_windows"] = JsonNode.Parse("""
+            {
+              "claude": {"weekly_resets_at": null, "weekly_window_hours": 168, "weekly_used_percent": 0, "source": "live"},
+              "codex": {"weekly_resets_at": "2026-11-25T00:00:00Z", "weekly_window_hours": 168, "source": "live",
+                        "extra_windows": [{"id": "bad", "used_percent": 5},
+                                          {"id": "ok", "title": "OK", "resets_at": null, "used_percent": 5}]}
+            }
+            """));
+        var r = ReportDecoder.Decode(data);
+        Assert.False(r.QuotaWindows!.ContainsKey("claude"));
+        var codex = r.QuotaWindows["codex"];
+        Assert.Equal("2026-11-25T00:00:00Z", codex.WeeklyResetsAt);
+        Assert.Equal(["ok"], codex.ExtraWindows!.Select(x => x.Id).ToArray());
+        Assert.NotEmpty(r.Projects);
+    }
+
+    [Fact]
     public void TestMissingSubscriptionsDecodesAsNil()
     {
         var data = MutatedFixture(o => o.Remove("subscriptions"));
@@ -284,6 +318,68 @@ public sealed class DecodingTests : KanjoTestCase
         Assert.Null(days[0].ByAgent);
         Assert.Equal(0.75, days[1].ByAgent!["claude"]);
         Assert.Equal(0.25, days[1].ByAgent!["codex"]);
+    }
+
+    [Fact]
+    public void TestDayTokenCountsAboveIntMaxDecode()
+    {
+        const long big = 3_000_000_000L;
+        var data = MutatedFixture(o =>
+        {
+            var day = o["projects"]!.AsArray()[0]!["by_day"]!.AsArray()[0]!.AsObject();
+            day["tokens"] = big;
+            day["by_agent_tokens"] = new JsonObject { ["claude"] = big };
+        });
+        var r = ReportDecoder.Decode(data);
+        var d = r.Projects[0].ByDay[0];
+        Assert.Equal(big, d.Tokens);
+        Assert.Equal(big, d.ByAgentTokens!["claude"]);
+    }
+
+    [Fact]
+    public void WideCountsDecodeAndReconcileWithoutIntOverflow()
+    {
+        const long big = 3_000_000_000L;
+        const long trillion = 1_000_000_000_000L;
+        var data = MutatedFixture(o =>
+        {
+            var project = o["projects"]!.AsArray()[0]!.AsObject();
+            project["sessions"] = big;
+            project["by_agent"]!.AsArray()[0]!["sessions"] = big;
+            project["by_branch"] = new JsonArray(new JsonObject { ["branch"] = "synthetic", ["cost"] = 0, ["sessions"] = big });
+            project["sessions_detail"]!.AsArray()[0]!["tokens"]!["total"] = big;
+            project["sessions_detail"]!.AsArray()[0]!["subagents"] = big;
+            o["totals"]!["sessions"] = trillion;
+            o["totals"]!["unique_sessions"] = big;
+            o["totals"]!["tokens"]!["total"] = trillion;
+            foreach (var name in new[] { "unattributed", "excluded", "parse_failed" })
+                o["buckets"]![name]!["sessions"] = big;
+        });
+        var report = ReportDecoder.Decode(data);
+        var project = report.Projects[0];
+        Assert.Equal(big, project.Sessions);
+        Assert.Equal(big, project.ByAgent[0].Sessions);
+        Assert.Equal(big, project.ByBranch[0].Sessions);
+        Assert.Equal(big, project.SessionsDetail[0].Tokens.Total);
+        Assert.Equal(big, project.SessionsDetail[0].Subagents);
+        Assert.Equal(trillion, report.Totals.Sessions);
+        Assert.Equal(big, report.Totals.UniqueSessions);
+        Assert.Equal(trillion, report.Totals.Tokens.Total);
+        Assert.Equal(big, report.Buckets.ParseFailed.Sessions);
+        Assert.Equal(big, report.Buckets.Unattributed.Sessions);
+        Assert.Equal(big, report.Buckets.Excluded.Sessions);
+        Assert.True(new Reconciliation(report).Sessions.Summed >= 9_000_000_000L);
+    }
+
+    [Fact]
+    public void WideDiskCountsDecodeAndSum()
+    {
+        const string json = """{"schema_version":1,"generated_at":"synthetic","total_bytes":5000000000000,"reclaimable_bytes":5000000000000,"agents":[{"agent":"test","label":"Test","bytes":5000000000000,"entries":[{"id":"a","kind":"cache","path":"/synthetic","bytes":5000000000000,"files":3000000000,"deletable":"always"}]}]}""";
+        using var doc = JsonDocument.Parse(json);
+        var report = DiskReport.Decode(doc.RootElement);
+        Assert.Equal(5_000_000_000_000L, report.SummedReclaimableBytes);
+        Assert.Equal(3_000_000_000L, report.AllEntries[0].Files);
+        Assert.Equal("5 TB", Fmt.Bytes(report.TotalBytes));
     }
 
     [Fact]

@@ -28,7 +28,8 @@ from .sources import (
     antigravity, claude, codebuddy, codex, copilot, deepseek_harness,
     devin, grok_bot, hermes, kimicode, mimocode, minimax, musecode,
     omp, openclaw, opencode, pi, prime_agent, qoder_ide, qodercli,
-    qodercli_cn, qoderwork, qwenwork, workbuddy, workbuddy_ai, zcode,
+    qodercli_cn, qoderwork, qwenwork, trae, trae_cn, workbuddy,
+    workbuddy_ai, zcode,
 )
 from .sources.base import AGENT_LABELS, env_dirs, iso_utc, local_day
 
@@ -57,6 +58,7 @@ AGENT_ORDER = [
     "qoderwork", "qodercli", "qodercli_cn", "zcode", "kimicode", "musecode",
     "codebuddy", "qoder_ide", "hermes", "openclaw", "devin", "mimocode",
     "prime_agent", "omp", "deepseek_harness", "qwenwork",
+    "trae", "trae_cn",
     "claude-desktop",
 ]
 _PARSERS = {
@@ -86,6 +88,8 @@ _PARSERS = {
     "prime_agent": prime_agent,
     "omp": omp,
     "deepseek_harness": deepseek_harness,
+    "trae": trae,
+    "trae_cn": trae_cn,
 }
 _OLDER = re.compile(r"^(\d+)d$")
 
@@ -180,13 +184,16 @@ def default_roots() -> dict:
 
     opencode_default = (winsupport.join(winsupport.user_profile() or "", ".local", "share", "opencode")
                         if win else "~/.local/share/opencode")
-    claude_app_default = (winsupport.join(winsupport.app_data() or "", "Claude")
-                          if win else "~/Library/Application Support/Claude")
     devin_default = winsupport.join(winsupport.local_data_dir("devin"), "cli") if win else "~/.local/share/devin/cli"
     musecode_default = winsupport.local_data_dir("muse") if win else "~/.local/share/muse"
+    # Same isolation as ``_dir``: ``KANJO_DATA_DIR`` without the explicit override
+    # must not point at the real scratch dir or the real Claude app cache.
+    scratch = (winsupport.expanduser(os.environ["KANJO_SCRATCH_DIR"])
+               if os.environ.get("KANJO_SCRATCH_DIR")
+               else None if os.environ.get("KANJO_DATA_DIR") else _default_scratch())
     return {
         "claude_projects": env_dirs("KANJO_CLAUDE_DIR", ["~/.claude/projects"]),
-        "scratch": winsupport.expanduser(os.environ.get("KANJO_SCRATCH_DIR") or _default_scratch()),
+        "scratch": scratch,
         "codex_dirs": env_dirs("KANJO_CODEX_DIR", ["~/.codex/sessions", "~/.codex/archived_sessions"]),
         "antigravity_dirs": env_dirs("KANJO_ANTIGRAVITY_DIR", [
             "~/.gemini/antigravity-cli/conversations",
@@ -197,8 +204,11 @@ def default_roots() -> dict:
         "grok": _dir("KANJO_GROK_DIR", "~/.grok", "~/.grok"),
         "qwen": _dir("KANJO_QWEN_DIR", "~/.qwen", "~/.qwen"),
         "commandcode": _dir("KANJO_COMMANDCODE_DIR", "~/.commandcode", "~/.commandcode"),
-        "claude_app": winsupport.expanduser(
-            os.environ.get("KANJO_CLAUDE_APP_CACHE") or claude_app_default),
+        "claude_app": _dir(
+            "KANJO_CLAUDE_APP_CACHE",
+            "~/Library/Application Support/Claude",
+            winsupport.join(winsupport.app_data() or "", "Claude"),
+        ),
         "minimax": _dir("KANJO_MINIMAX_DIR", "~/.minimax", "~/.minimax"),
         "opencode": _dir("KANJO_OPENCODE_DIR", "~/.local/share/opencode", opencode_default),
         "copilot": _dir("KANJO_COPILOT_DIR", "~/.copilot", "~/.copilot"),
@@ -232,6 +242,8 @@ def default_roots() -> dict:
         "prime_agent": _dir("KANJO_PRIME_AGENT_DIR", "~/.prime/agent/sessions", "~/.prime/agent/sessions"),
         "omp": _dir("KANJO_OMP_DIR", "~/.omp/agent/sessions", "~/.omp/agent/sessions"),
         "deepseek_harness": _dir("KANJO_DEEPSEEK_HARNESS_DIR", "~/.tokei/cache/dsh-sessions", "~/.tokei/cache/dsh-sessions"),
+        "trae": _dir("KANJO_TRAE_DIR", "~/Library/Application Support/Trae"),
+        "trae_cn": _dir("KANJO_TRAE_CN_DIR", "~/Library/Application Support/Trae CN"),
     }
 
 
@@ -462,9 +474,10 @@ def report(roots: Optional[dict] = None, now: Optional[float] = None, ledger: Op
     _load_worktree_cache(wt_cache)
     ledger = ledger or Ledger()
     repo_list = repos() if repos is not None else list(roots.get("repos") or [])
-    with ThreadPoolExecutor(max_workers=min(2, os.cpu_count() or 1)) as executor:
+    with ThreadPoolExecutor(max_workers=min(2, os.cpu_count() or 1)) as executor, \
+            ThreadPoolExecutor(max_workers=8) as git_executor:
         grouped = _collect(roots, now, _imported_index(ledger), executor, valid_entries=valid_entries,
-                           repos=repo_list)
+                           repos=repo_list, git_executor=git_executor)
     agents = []
     total = 0
     reclaim = 0
@@ -504,14 +517,20 @@ def report(roots: Optional[dict] = None, now: Optional[float] = None, ledger: Op
 def _load_worktree_cache(saved: Optional[dict]) -> None:
     """Fill the dirty and merge caches from the disk report cache.
 
-    Dirty keys are ``path\0head_mtime\0index_mtime``; merge keys are
+    Dirty keys are ``path\0head_mtime\0index_mtime`` with ``[dirty, checked_at]``
+    (an older plain bool counts as checked at 0); merge keys are
     ``merge\0path\0head_sha\0default_sha`` with ``[merged, merged_into]``.
     """
     for k, v in (saved or {}).items():
         parts = k.split("\0")
         if len(parts) == 3:
+            if isinstance(v, bool):
+                v = [v, 0.0]
+            if not (isinstance(v, list) and len(v) == 2 and isinstance(v[0], bool)
+                    and isinstance(v[1], (int, float))):
+                continue
             try:
-                _WORKTREE_DIRTY_CACHE[(parts[0], int(parts[1]), int(parts[2]))] = v
+                _WORKTREE_DIRTY_CACHE[(parts[0], int(parts[1]), int(parts[2]))] = (v[0], float(v[1]))
             except ValueError:
                 pass
         elif len(parts) == 4 and parts[0] == "merge":
@@ -520,7 +539,7 @@ def _load_worktree_cache(saved: Optional[dict]) -> None:
 
 
 def _dump_worktree_cache() -> dict:
-    saved = {("%s\0%d\0%d" % (k[0], k[1], k[2])): v for k, v in _WORKTREE_DIRTY_CACHE.items()}
+    saved = {("%s\0%d\0%d" % (k[0], k[1], k[2])): [v[0], v[1]] for k, v in _WORKTREE_DIRTY_CACHE.items()}
     for (path, head, target), (merged, ref) in _WORKTREE_MERGE_CACHE.items():
         saved["merge\0%s\0%s\0%s" % (path, head, target)] = [merged, ref]
     return saved
@@ -528,7 +547,8 @@ def _dump_worktree_cache() -> dict:
 
 def clean(ids: List[str], older_than_days: Optional[int] = None, dry_run: bool = False, yes: bool = False,
           now: Optional[float] = None, roots: Optional[dict] = None, trash_dir: Optional[str] = None,
-          ledger: Optional[Ledger] = None, merged_worktrees: bool = False) -> dict:
+          ledger: Optional[Ledger] = None, merged_worktrees: bool = False,
+          only_paths: Optional[List[str]] = None) -> dict:
     """Move ``ids`` into the Trash. Without ``yes``, or with ``dry_run``, nothing is moved.
 
     ``older_than_days`` keeps files newer than that many days. Worktrees are removed
@@ -568,6 +588,7 @@ def clean(ids: List[str], older_than_days: Optional[int] = None, dry_run: bool =
     moved: List[str] = []
     skipped = []
     freed = 0
+    allowed = set(only_paths) if only_paths is not None else None
     targets: List[str] = []
     for eid in ids:
         if eid == "claude:scratch":
@@ -583,6 +604,8 @@ def clean(ids: List[str], older_than_days: Optional[int] = None, dry_run: bool =
                 targets.append(entry["id"])
             else:
                 skipped.append({"id": entry["id"], "reason": "not_merged"})
+    open_paths: Optional[List[str]] = None
+    open_paths_ready = False
     seen_targets = set()
     for eid in targets:
         if eid in seen_targets:
@@ -603,22 +626,42 @@ def clean(ids: List[str], older_than_days: Optional[int] = None, dry_run: bool =
         if entry["blocked"] and not partial:
             skipped.append({"id": eid, "reason": ",".join(entry["blocked"])})
             continue
+        if entry.get("kind") == "scratch":
+            if not open_paths_ready:
+                open_paths = _run_path_probe()
+                open_paths_ready = True
+            in_use = _path_in_use(entry["path"], open_paths)
+            if in_use is None or in_use:
+                skipped.append({"id": eid, "reason": "active"})
+                continue
         detail = None
+        part_moved: List[str] = []
+        part_freed = 0
+        file_skips: List[dict] = []
+        reason = None
         try:
             if entry["kind"] == "worktrees":
+                if allowed is not None and entry["path"] not in allowed:
+                    skipped.append({"id": entry["id"], "reason": "changed"})
+                    continue
                 part_moved, part_freed, reason, detail = _clean_worktree(entry, older_than_days, now, do_it)
-                file_skips: List[dict] = []
             else:
                 root = _norm(entry["path"])
                 nested = [p for p in all_paths if _inside(p, root)]
+                if entry["kind"] == "sessions":
+                    nested += _kept_in_sessions(agent, root)
+                    if do_it:
+                        _reimport_changed_logs(agent, entry["path"], ledger)
                 part_moved, part_freed, reason, file_skips = _clean_tree(
                     entry, older_than_days, now, do_it, trash_root, agent=agent, imported=imported,
-                    recycle_bin=recycle_bin, nested=nested)
+                    recycle_bin=recycle_bin, nested=nested, allowed=allowed)
         except OSError:
-            # A partial per-file clean may already have moved files before failing.
             if do_it:
                 disk_cache.invalidate()
             skipped.append({"id": eid, "reason": "move_failed"})
+            moved.extend(part_moved)
+            freed += part_freed
+            skipped.extend(file_skips)
             continue
         if reason:
             skip = {"id": eid, "reason": reason}
@@ -626,10 +669,14 @@ def clean(ids: List[str], older_than_days: Optional[int] = None, dry_run: bool =
                 skip["detail"] = detail
             skipped.append(skip)
             skipped.extend(file_skips)
+            moved.extend(part_moved)
+            freed += part_freed
             continue
         moved.extend(part_moved)
         freed += part_freed
         skipped.extend(file_skips)
+    if allowed is not None:
+        skipped.extend({"id": path, "reason": "changed"} for path in sorted(allowed - set(moved)))
     if do_it and moved:
         disk_cache.invalidate()
     result = {"moved": moved, "freed_bytes": freed, "skipped": skipped}
@@ -643,7 +690,8 @@ def clean(ids: List[str], older_than_days: Optional[int] = None, dry_run: bool =
 def _collect(roots: dict, now: float, imported: Dict[str, set],
              executor: ThreadPoolExecutor,
              valid_entries: Optional[Dict[str, dict]] = None,
-             repos: Optional[List[str]] = None) -> Dict[str, List[dict]]:
+             repos: Optional[List[str]] = None,
+             git_executor: Optional[ThreadPoolExecutor] = None) -> Dict[str, List[dict]]:
     grouped: Dict[str, List[dict]] = {}
     used = set()
     pending = []
@@ -666,12 +714,16 @@ def _collect(roots: dict, now: float, imported: Dict[str, set],
             return
         counts = executor.submit(_import_counts, agent, path, imported) if kind == "sessions" else None
         dirty = merge = None
-        if kind == "worktrees":
-            dirty = executor.submit(_worktree_dirty, path)
-            merge = executor.submit(_merge_status, path)
+        if kind in ("scratch", "worktrees"):
             if not probe:
                 # lsof takes a moment; it runs beside the scan and is read at the end.
                 probe.append(_start_cwd_probe())
+        if kind == "worktrees":
+            # Git subprocesses wait on the OS and can run independently of the
+            # filesystem measurements, which use a smaller pool.
+            git_pool = git_executor or executor
+            dirty = git_pool.submit(_worktree_dirty, path)
+            merge = git_pool.submit(_merge_status, path)
         parts = []
         shallow = None
         if eid == "claude:scratch":
@@ -698,7 +750,8 @@ def _collect(roots: dict, now: float, imported: Dict[str, set],
     projects = list(roots.get("claude_projects") or [])
     for path in projects:
         if _isdir(path):
-            add("claude", _session_id("claude", path, used), "sessions", path)
+            add("claude", _session_id("claude", path, used), "sessions", path,
+                exclude=_kept_in_sessions("claude", path) or None)
     for parent in _parents(projects):
         for name, eid in (("shell-snapshots", "claude:shell-snapshots"), ("debug", "claude:debug")):
             path = os.path.join(parent, name)
@@ -826,23 +879,29 @@ def _collect(roots: dict, now: float, imported: Dict[str, set],
 
     wb_root = roots.get("workbuddy")
     if wb_root and _isdir(wb_root):
-        cand = os.path.join(wb_root, "projects") if os.path.basename(wb_root) != "projects" and _isdir(os.path.join(wb_root, "projects")) else wb_root
-        add("workbuddy", take_id("workbuddy:sessions"), "sessions", cand, note="WorkBuddy sessions.")
+        # Here and below: only the sessions folder itself. Without it the tool's home
+        # folder (settings, auth) would become a "sessions" entry and be cleaned.
+        cand = wb_root if os.path.basename(wb_root) == "projects" else os.path.join(wb_root, "projects")
+        if _isdir(cand):
+            add("workbuddy", take_id("workbuddy:sessions"), "sessions", cand, note="WorkBuddy sessions.")
 
     wb_ai_root = roots.get("workbuddy_ai")
     if wb_ai_root and _isdir(wb_ai_root):
-        cand = os.path.join(wb_ai_root, "projects") if os.path.basename(wb_ai_root) != "projects" and _isdir(os.path.join(wb_ai_root, "projects")) else wb_ai_root
-        add("workbuddy_ai", take_id("workbuddy_ai:sessions"), "sessions", cand, note="WorkBuddy Intl. sessions.")
+        cand = wb_ai_root if os.path.basename(wb_ai_root) == "projects" else os.path.join(wb_ai_root, "projects")
+        if _isdir(cand):
+            add("workbuddy_ai", take_id("workbuddy_ai:sessions"), "sessions", cand, note="WorkBuddy Intl. sessions.")
 
     qwork_root = roots.get("qwenwork")
     if qwork_root and _isdir(qwork_root):
-        cand = os.path.join(qwork_root, "logs", "sessions") if os.path.basename(qwork_root) != "sessions" and _isdir(os.path.join(qwork_root, "logs", "sessions")) else qwork_root
-        add("qwenwork", take_id("qwenwork:sessions"), "sessions", cand, note="QwenWork sessions.")
+        cand = qwork_root if os.path.basename(qwork_root) == "sessions" else os.path.join(qwork_root, "logs", "sessions")
+        if _isdir(cand):
+            add("qwenwork", take_id("qwenwork:sessions"), "sessions", cand, note="QwenWork sessions.")
 
     gb_root = roots.get("grok_bot")
     if gb_root and _isdir(gb_root):
-        cand = os.path.join(gb_root, "sand-client-persistence") if os.path.basename(gb_root) != "sand-client-persistence" and _isdir(os.path.join(gb_root, "sand-client-persistence")) else gb_root
-        add("grok_bot", take_id("grok_bot:sessions"), "sessions", cand, note="Grok Bot sessions.")
+        cand = gb_root if os.path.basename(gb_root) == "sand-client-persistence" else os.path.join(gb_root, "sand-client-persistence")
+        if _isdir(cand):
+            add("grok_bot", take_id("grok_bot:sessions"), "sessions", cand, note="Grok Bot sessions.")
 
     qw_root = roots.get("qoderwork")
     if qw_root and (_isdir(qw_root) or os.path.isfile(qw_root)):
@@ -860,13 +919,15 @@ def _collect(roots: dict, now: float, imported: Dict[str, set],
 
     qc_root = roots.get("qodercli")
     if qc_root and _isdir(qc_root):
-        cand = os.path.join(qc_root, "projects") if os.path.basename(qc_root) != "projects" and _isdir(os.path.join(qc_root, "projects")) else qc_root
-        add("qodercli", take_id("qodercli:sessions"), "sessions", cand, note="Qoder CLI sessions.")
+        cand = qc_root if os.path.basename(qc_root) == "projects" else os.path.join(qc_root, "projects")
+        if _isdir(cand):
+            add("qodercli", take_id("qodercli:sessions"), "sessions", cand, note="Qoder CLI sessions.")
 
     qc_cn_root = roots.get("qodercli_cn")
     if qc_cn_root and _isdir(qc_cn_root):
-        cand = os.path.join(qc_cn_root, "projects") if os.path.basename(qc_cn_root) != "projects" and _isdir(os.path.join(qc_cn_root, "projects")) else qc_cn_root
-        add("qodercli_cn", take_id("qodercli_cn:sessions"), "sessions", cand, note="Qoder CN sessions.")
+        cand = qc_cn_root if os.path.basename(qc_cn_root) == "projects" else os.path.join(qc_cn_root, "projects")
+        if _isdir(cand):
+            add("qodercli_cn", take_id("qodercli_cn:sessions"), "sessions", cand, note="Qoder CN sessions.")
 
     zc_root = roots.get("zcode")
     if zc_root and (_isdir(zc_root) or os.path.isfile(zc_root)):
@@ -878,18 +939,21 @@ def _collect(roots: dict, now: float, imported: Dict[str, set],
 
     kc_root = roots.get("kimicode")
     if kc_root and _isdir(kc_root):
-        cand = os.path.join(kc_root, "sessions") if os.path.basename(kc_root) != "sessions" and _isdir(os.path.join(kc_root, "sessions")) else kc_root
-        add("kimicode", take_id("kimicode:sessions"), "sessions", cand, note="Kimi Code sessions.")
+        cand = kc_root if os.path.basename(kc_root) == "sessions" else os.path.join(kc_root, "sessions")
+        if _isdir(cand):
+            add("kimicode", take_id("kimicode:sessions"), "sessions", cand, note="Kimi Code sessions.")
 
     mc_root = roots.get("musecode")
     if mc_root and _isdir(mc_root):
-        cand = os.path.join(mc_root, "sessions") if os.path.basename(mc_root) != "sessions" and _isdir(os.path.join(mc_root, "sessions")) else mc_root
-        add("musecode", take_id("musecode:sessions"), "sessions", cand, note="Muse Code sessions.")
+        cand = mc_root if os.path.basename(mc_root) == "sessions" else os.path.join(mc_root, "sessions")
+        if _isdir(cand):
+            add("musecode", take_id("musecode:sessions"), "sessions", cand, note="Muse Code sessions.")
 
     cb_root = roots.get("codebuddy")
     if cb_root and _isdir(cb_root):
-        cand = os.path.join(cb_root, "projects") if os.path.basename(cb_root) != "projects" and _isdir(os.path.join(cb_root, "projects")) else cb_root
-        add("codebuddy", take_id("codebuddy:sessions"), "sessions", cand, note="CodeBuddy sessions.")
+        cand = cb_root if os.path.basename(cb_root) == "projects" else os.path.join(cb_root, "projects")
+        if _isdir(cand):
+            add("codebuddy", take_id("codebuddy:sessions"), "sessions", cand, note="CodeBuddy sessions.")
 
     qi_root = roots.get("qoder_ide")
     if qi_root and (_isdir(qi_root) or os.path.isfile(qi_root)):
@@ -905,8 +969,9 @@ def _collect(roots: dict, now: float, imported: Dict[str, set],
 
     oc_root = roots.get("openclaw")
     if oc_root and _isdir(oc_root):
-        cand = os.path.join(oc_root, "agents") if _isdir(os.path.join(oc_root, "agents")) else oc_root
-        add("openclaw", take_id("openclaw:sessions"), "sessions", cand, note="OpenClaw sessions.")
+        cand = oc_root if os.path.basename(oc_root) == "agents" else os.path.join(oc_root, "agents")
+        if _isdir(cand):
+            add("openclaw", take_id("openclaw:sessions"), "sessions", cand, note="OpenClaw sessions.")
 
     dv_root = roots.get("devin")
     if dv_root and (_isdir(dv_root) or os.path.isfile(dv_root)):
@@ -922,17 +987,26 @@ def _collect(roots: dict, now: float, imported: Dict[str, set],
 
     prime_root = roots.get("prime_agent")
     if prime_root and _isdir(prime_root):
-        cand = os.path.join(prime_root, "sessions") if os.path.basename(prime_root) != "sessions" and _isdir(os.path.join(prime_root, "sessions")) else prime_root
-        add("prime_agent", take_id("prime_agent:sessions"), "sessions", cand, note="Prime Agent sessions.")
+        cand = prime_root if os.path.basename(prime_root) == "sessions" else os.path.join(prime_root, "sessions")
+        if _isdir(cand):
+            add("prime_agent", take_id("prime_agent:sessions"), "sessions", cand, note="Prime Agent sessions.")
 
     omp_root = roots.get("omp")
     if omp_root and _isdir(omp_root):
-        cand = os.path.join(omp_root, "sessions") if os.path.basename(omp_root) != "sessions" and _isdir(os.path.join(omp_root, "sessions")) else omp_root
-        add("omp", take_id("omp:sessions"), "sessions", cand, note="OMP sessions.")
+        cand = omp_root if os.path.basename(omp_root) == "sessions" else os.path.join(omp_root, "sessions")
+        if _isdir(cand):
+            add("omp", take_id("omp:sessions"), "sessions", cand, note="OMP sessions.")
 
     dsh_root = roots.get("deepseek_harness")
     if dsh_root and _isdir(dsh_root):
         add("deepseek_harness", take_id("deepseek_harness:sessions"), "sessions", dsh_root, note="DeepSeek Harness sessions.")
+
+    for agent in ("trae", "trae_cn"):
+        trae_root = roots.get(agent)
+        if trae_root and _isdir(trae_root):
+            cand = os.path.join(trae_root, "logs") if _isdir(os.path.join(trae_root, "logs")) else trae_root
+            add(agent, take_id(f"{agent}:sessions"), "sessions", cand,
+                note=f"{LABELS[agent]} renderer logs.")
 
     # Resolve in discovery order so scheduling never changes ids or JSON ordering.
     cwds: List[Optional[List[str]]] = []
@@ -946,7 +1020,8 @@ def _collect(roots: dict, now: float, imported: Dict[str, set],
         merged = merged_into = None
         if merge is not None:
             merged, merged_into = merge.result()
-        if dirty is not None and dirty.result():
+        if dirty is not None and (dirty.result() or (
+                measured["newest"] is not None and _worktree_dirty(path, edited_after=measured["newest"]))):
             blocked.append("uncommitted_changes")
         if kind == "worktrees" and merged:
             # A merged branch only needs an idle hour and no process working in it.
@@ -954,11 +1029,18 @@ def _collect(roots: dict, now: float, imported: Dict[str, set],
             if not busy and not blocked:
                 if not cwds:
                     cwds.append(_finish_cwd_probe(probe[0] if probe else None))
-                busy = _cwd_inside(path, cwds[0])
+                probe_busy = _path_in_use(path, cwds[0] if cwds else None)
+                busy = probe_busy is None or probe_busy
             if busy:
                 blocked.append("active")
         elif kind in ("scratch", "worktrees") and measured["active"]:
             blocked.append("active")
+        elif kind == "scratch" and not measured["active"]:
+            if not cwds:
+                cwds.append(_finish_cwd_probe(probe[0] if probe else None))
+            probe_busy = _path_in_use(path, cwds[0] if cwds else None)
+            if probe_busy is None or probe_busy:
+                blocked.append("active")
         log_files = imported_files = None
         if counts is not None:
             log_files, imported_files = counts.result()
@@ -1088,6 +1170,54 @@ def _log_paths(agent: str, root: str) -> Optional[List[str]]:
     return [path for path, _parent in module.discover([root])]
 
 
+def _reimport_changed_logs(agent: str, root: str, ledger: Ledger) -> None:
+    """Import again the logs under ``root`` that changed since their ledger row.
+
+    The report ignores signatures (a live log would otherwise stay ``not_imported``
+    forever), so right before the move is the last chance: replies appended after
+    the last export, or a session first recorded as an empty marker, would otherwise
+    only exist in the Trash copy. Logs with no row at all are left alone; they stay
+    ``not_imported`` and are skipped as before.
+    """
+    from .cache import _signature
+    logs = _log_paths(agent, root)
+    if not logs:
+        return
+    by_path = ledger.signatures_by_path()
+    changed = False
+    for path in logs:
+        sigs = by_path.get(path)
+        if sigs is None:
+            sigs = by_path.get(winsupport.normpath(path))
+        if sigs is not None and _signature(path) not in sigs:
+            changed = True
+            break
+    if changed:
+        from .export import scan
+        scan({agent: [root]}, cache=None, ledger=ledger)
+
+
+def _kept_in_sessions(agent: str, root: str) -> List[str]:
+    """Folders inside a sessions entry that are not session logs and never move.
+
+    Claude Code keeps its per-project auto-memory in ``<projects>/<project>/memory``,
+    next to the logs. Cleaning the logs must leave it where Claude Code reads it.
+    """
+    if agent != "claude":
+        return []
+    found = []
+    try:
+        with os.scandir(root) as it:
+            projects = sorted(ent.path for ent in it if ent.is_dir(follow_symlinks=False))
+    except OSError:
+        return []
+    for project in projects:
+        memory = os.path.join(project, "memory")
+        if os.path.lexists(memory):
+            found.append(_norm(memory))
+    return found
+
+
 def _partial_session_clean(entry: dict, agent: str, days: Optional[int]) -> bool:
     """Per-file clean when ``--older-than`` is set and ``not_imported`` is the only block.
 
@@ -1142,7 +1272,10 @@ def _brain_scratches(brain_root: str) -> List[Tuple[str, str]]:
     return found
 
 
-_WORKTREE_DIRTY_CACHE: Dict[Tuple[str, int, int], bool] = {}
+# (path, head mtime, index mtime) -> (dirty, wall-clock time git status started).
+# Edits to tracked or untracked files touch neither mtime, so a clean result is only
+# reused while nothing in the tree is newer than that check (see _collect).
+_WORKTREE_DIRTY_CACHE: Dict[Tuple[str, int, int], Tuple[bool, float]] = {}
 
 
 def _git_head_index_mtimes(path: str) -> Optional[Tuple[int, int]]:
@@ -1174,13 +1307,18 @@ def _git_head_index_mtimes(path: str) -> Optional[Tuple[int, int]]:
     return (head_mtime, index_mtime)
 
 
-def _worktree_dirty(path: str) -> bool:
-    """True when ``git status --porcelain`` is non-empty, or git cannot say."""
+def _worktree_dirty(path: str, edited_after: Optional[float] = None) -> bool:
+    """True when ``git status --porcelain`` is non-empty, or git cannot say.
+
+    A saved clean result is ignored when ``edited_after`` (the tree's newest mtime)
+    is not older than the time that result was checked.
+    """
     mtimes = _git_head_index_mtimes(path)
     if mtimes is not None:
-        key = (path, mtimes[0], mtimes[1])
-        if key in _WORKTREE_DIRTY_CACHE:
-            return _WORKTREE_DIRTY_CACHE[key]
+        hit = _WORKTREE_DIRTY_CACHE.get((path, mtimes[0], mtimes[1]))
+        if hit is not None and (hit[0] or edited_after is None or edited_after < hit[1]):
+            return hit[0]
+    checked_at = time.time()
     try:
         proc = subprocess.run(
             ["git", "-c", "core.hooksPath=" + _no_hooks(), "-C", path, "status", "--porcelain"],
@@ -1192,7 +1330,9 @@ def _worktree_dirty(path: str) -> bool:
         return True
     is_dirty = bool(proc.stdout.strip())
     if mtimes is not None:
-        _WORKTREE_DIRTY_CACHE[(path, mtimes[0], mtimes[1])] = is_dirty
+        for old in [k for k in _WORKTREE_DIRTY_CACHE if k[0] == path]:
+            _WORKTREE_DIRTY_CACHE.pop(old, None)
+        _WORKTREE_DIRTY_CACHE[(path, mtimes[0], mtimes[1])] = (is_dirty, checked_at)
     return is_dirty
 
 
@@ -1521,9 +1661,10 @@ def _is_merged(path: str, head: str, target: str) -> Optional[bool]:
 
 
 def _start_cwd_probe() -> Optional[subprocess.Popen]:
-    """Start ``lsof`` listing every process's working directory, in the background.
+    """Start ``lsof`` listing cwd and open file paths for every process, in the background.
 
-    POSIX only and best effort: no ``lsof`` (or Windows) means no probe.
+    POSIX only and best effort: no ``lsof`` (or Windows) means no probe. One call
+    per report or per ``clean()`` replaces per-directory ``lsof +D`` scans.
     """
     if winsupport.is_windows():
         return None
@@ -1531,14 +1672,20 @@ def _start_cwd_probe() -> Optional[subprocess.Popen]:
     if not lsof:
         return None
     try:
-        return subprocess.Popen([lsof, "-n", "-w", "-d", "cwd", "-FpRn"],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        # In the C locale (the apps start the CLI without LANG) lsof prints non-ASCII
+        # bytes as \xNN; a UTF-8 locale gets raw bytes, and _finish_cwd_probe unescapes.
+        return subprocess.Popen([lsof, "-n", "-w", "-FpRn"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=dict(os.environ, LC_ALL="en_US.UTF-8"))
     except OSError:
         return None
 
 
+_LSOF_HEX = re.compile(rb"\\x([0-9a-fA-F]{2})")
+
+
 def _finish_cwd_probe(proc: Optional[subprocess.Popen]) -> Optional[List[str]]:
-    """Working directories from ``_start_cwd_probe``; ``None`` when unknown."""
+    """Cwd and open-file paths from ``_start_cwd_probe``; ``None`` when unknown."""
     if proc is None:
         return None
     try:
@@ -1552,7 +1699,8 @@ def _finish_cwd_probe(proc: Optional[subprocess.Popen]) -> Optional[List[str]]:
     # lsof exits 1 when some processes could not be inspected; the rest is still valid.
     # This scan's own git commands run inside the worktrees, so they do not count.
     me = str(os.getpid()).encode()
-    found = []
+    found: List[str] = []
+    seen = set()
     ours = False
     for line in out.splitlines():
         if line.startswith(b"p"):
@@ -1560,26 +1708,60 @@ def _finish_cwd_probe(proc: Optional[subprocess.Popen]) -> Optional[List[str]]:
         elif line.startswith(b"R"):
             ours = ours or line[1:] == me
         elif line.startswith(b"n") and not ours:
-            found.append(line[1:].decode("utf-8", "surrogateescape"))
+            p = _LSOF_HEX.sub(lambda m: bytes([int(m.group(1), 16)]), line[1:]).decode("utf-8", "surrogateescape")
+            if p not in seen:
+                seen.add(p)
+                found.append(p)
     return found
 
 
-def _cwd_inside(path: str, cwds: Optional[List[str]]) -> bool:
-    if not cwds:
+def _lsof_bin() -> Optional[str]:
+    if winsupport.is_windows():
+        return None
+    return shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else None)
+
+
+def _path_in_use(path: str, paths: Optional[List[str]]) -> Optional[bool]:
+    """True when a process cwd or open file is under ``path``; ``None`` if unknown (POSIX lsof)."""
+    if winsupport.is_windows():
         return False
-    real = os.path.realpath(path)
-    return any(cwd == real or _inside(cwd, real) for cwd in cwds)
+    if not _lsof_bin():
+        return None
+    if paths is None:
+        return None
+    if not paths:
+        return False
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        real = _norm(path)
+    for p in paths:
+        try:
+            rp = os.path.realpath(p)
+        except OSError:
+            rp = p
+        if rp == real or _inside(rp, real):
+            return True
+    return False
+
+
+def _run_path_probe() -> Optional[List[str]]:
+    """One ``lsof`` listing cwd and open files; reused for every scratch entry in ``clean()``."""
+    return _finish_cwd_probe(_start_cwd_probe())
 
 
 # ---- clean ----------------------------------------------------------------------------
 def _clean_tree(entry: dict, days: Optional[int], now: float, do_it: bool, trash_root: str,
                 agent: str = "", imported: Optional[Dict[str, set]] = None,
-                recycle_bin: bool = False, nested: Optional[List[str]] = None):
+                recycle_bin: bool = False, nested: Optional[List[str]] = None,
+                allowed: Optional[set] = None):
     root = entry["path"]
     if nested:
         root = _norm(root)
     if not os.path.exists(root):
         return [], 0, "not_found", []
+    if os.path.islink(root) or getattr(os.path, "isjunction", lambda _p: False)(root):
+        return [], 0, "refused", []
     if agent in ("minimax", "opencode", "qoderwork", "zcode", "qoder_ide", "hermes", "devin", "mimocode"):
         return [], 0, "never", []
 
@@ -1601,14 +1783,24 @@ def _clean_tree(entry: dict, days: Optional[int], now: float, do_it: bool, trash
             return [], 0, "nothing_to_move", []
         moved = []
         freed = 0
+        changed = []
         for path in items:
+            if allowed is not None and path not in allowed:
+                changed.append({"id": path, "reason": "changed"})
+                continue
             nbytes = measure(path, now)["bytes"]
             if do_it:
-                _relocate(path, _dest(entry["id"], os.path.basename(root), os.path.relpath(path, root)))
+                try:
+                    _relocate(path, _dest(entry["id"], os.path.basename(root), os.path.relpath(path, root)))
+                except OSError:
+                    changed.append({"id": entry["id"], "reason": "move_failed"})
+                    return moved, freed, "move_failed", changed
             moved.append(path)
             freed += nbytes
-        return moved, freed, None, []
+        return moved, freed, None, changed
     if days is None:
+        if allowed is not None and root not in allowed:
+            return [], 0, "changed", []
         if do_it:
             _relocate(root, _dest(entry["id"], os.path.basename(os.path.normpath(root))))
         return [root], entry["bytes"], None, []
@@ -1632,24 +1824,24 @@ def _clean_tree(entry: dict, days: Optional[int], now: float, do_it: bool, trash
     moved = []
     freed = 0
     locked = []
-    for path, nbytes, rel in movable:
+    for i, (path, nbytes, rel) in enumerate(movable):
+        if allowed is not None and path not in allowed:
+            file_skips.append({"id": path, "reason": "changed"})
+            continue
         if do_it:
             try:
                 _relocate(path, _dest(entry["id"], rel))
             except OSError:
-                if not winsupport.is_windows():
-                    raise
-                # A file held open by a running agent: keep going and move the rest
-                # of the entry. POSIX gives up on the whole entry instead (the raise
-                # above reaches clean()).
                 locked.append(path)
-                continue
+                if winsupport.is_windows():
+                    continue
+                file_skips.append({"id": path, "reason": "move_failed"})
+                for rest_path, _, _ in movable[i + 1:]:
+                    file_skips.append({"id": rest_path, "reason": "move_failed"})
+                break
         moved.append(path)
         freed += nbytes
     if locked:
-        # ``skipped[].id`` is an entry id (CONTRACT.md section 10), and the POSIX
-        # branch reports this same row when a move fails, so the shape does not
-        # depend on the platform. The files themselves are not part of the JSON.
         file_skips.append({"id": entry["id"], "reason": "move_failed"})
     return moved, freed, None, file_skips
 
@@ -1665,6 +1857,14 @@ def _clean_worktree(entry: dict, days: Optional[int], now: float, do_it: bool):
         return [], 0, "not_found", None
     if days is not None and _has_newer_file(path, now, days):
         return [], 0, "newer_than_cutoff", None
+    # Recheck immediately before removal; the report's cached status can be stale.
+    status = _git(path, "status", "--porcelain")
+    if status is None or status.returncode != 0 or status.stdout.strip():
+        return [], 0, "uncommitted_changes", None
+    head = _git_text(path, "rev-parse", "--verify", "-q", "HEAD")
+    _ref, target = _default_ref(path)
+    if not head or not target or _is_merged(path, head.strip(), target) is not True:
+        return [], 0, "not_merged", None
     if not do_it:
         return [path], entry["bytes"], None, None
     main = _main_repo(path)

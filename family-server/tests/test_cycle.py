@@ -159,7 +159,7 @@ class TestTrackingStartFiltering(unittest.TestCase):
             db.set_setting(conn, "timezone", "America/Toronto")
 
         fixed_now = datetime(2026, 11, 9, 20, 0, 0, tzinfo=timezone.utc)
-        html = generate_dashboard_html(self.db_path, now=fixed_now)
+        html = generate_dashboard_html(self.db_path, now=fixed_now, range_key="cycle")
 
         # Check cycle tokens: 7.0k tokens ($0.70)
         self.assertIn("7.0k", html)
@@ -243,22 +243,22 @@ class TestSettingsAuthCsrfValidation(unittest.TestCase):
         self.assertIn(status, (401, 403, 302))
 
     def test_settings_forbidden_for_non_admin(self):
-        # GET /settings as regular member -> 403
-        status, body, _ = self._request("GET", "/settings", session_id=self.member_session)
-        self.assertEqual(status, 403)
-        self.assertIn("Admin access required", body)
+        # A session whose email is not in FAMILY_ADMIN_EMAILS is revoked -> sent to /login
+        status, body, headers = self._request("GET", "/settings", session_id=self.member_session)
+        self.assertEqual(status, 302)
+        self.assertEqual(headers.get("Location"), "/login")
 
-        # POST /settings as regular member -> 403
+        # POST /settings with that session is refused the same way
         headers = {"Origin": "https://usage.example.com"}
-        status, body, _ = self._request(
+        status, body, headers = self._request(
             "POST",
             "/settings",
             data={"cycle_anchor_day": "9"},
             session_id=self.member_session,
             headers=headers,
         )
-        self.assertEqual(status, 403)
-        self.assertIn("Admin access required", body)
+        self.assertEqual(status, 302)
+        self.assertEqual(headers.get("Location"), "/login")
 
     def test_settings_csrf_protection(self):
         # POST with wrong origin -> 403 Forbidden
@@ -439,7 +439,7 @@ class TestDashboardCycleRendering(unittest.TestCase):
         self.assertIn("尚未设置计费周期起始日，当前按自然月展示", html)
         self.assertIn("/settings", html)
         # Default calendar month
-        self.assertIn("本周期 11/01 – 11/30", html)
+        self.assertIn("计费周期 11/01 – 11/30", html)
 
     def test_dashboard_renders_manager_set_cycle(self):
         with db.get_connection(self.db_path) as conn:
@@ -454,13 +454,15 @@ class TestDashboardCycleRendering(unittest.TestCase):
 
         # Prompt banner is gone
         self.assertNotIn("尚未设置计费周期起始日", html)
-        # Cycle header displays "本周期 11/09 – 12/08"
-        self.assertIn("本周期 11/09 – 12/08", html)
-        # Member card displays cycle metrics
-        self.assertIn("本周期", html)
-        self.assertIn("上周期", html)
-        self.assertIn("剩余天数", html)
+        # Cycle header displays "计费周期 11/09 – 12/08"
+        self.assertIn("计费周期 11/09 – 12/08", html)
+        # Header pill shows the days left and the reset date
+        self.assertIn("剩余 30 天", html)
         self.assertIn("至 12/09 重置", html)
+        # The cycle range compares against the previous cycle
+        cycle_html = generate_dashboard_html(self.db_path, now=fixed_now, range_key="cycle")
+        self.assertIn("周期 · 11/09 – 12/08", cycle_html)
+        self.assertIn("较上周期同期", cycle_html)
         # Header has settings link
         self.assertIn('<a href="/settings" class="settings-btn">设置</a>', html)
 

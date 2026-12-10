@@ -14,14 +14,17 @@ protocol SnapshotSource {
     var lastDeviceName: String? { get }
     /// 这台 iPhone 的 iCloud 账户识别码，与 Mac 设置页对照。
     var lastAccountCode: String? { get }
+    /// 上次读取时这台 iPhone 用不了 iCloud：没登录、被限制，或登录已失效需要重新输入密码。
+    var lastICloudSignedOut: Bool { get }
 }
 
 extension SnapshotSource {
     var lastDeviceName: String? { nil }
     var lastAccountCode: String? { nil }
+    var lastICloudSignedOut: Bool { false }
 }
 
-/// 读 App bundle 里的 sample-snapshot.json（由 ui/fixtures/sample.json 复制而来）。
+/// 读 App / Widget bundle 里的 sample-snapshot.json（由 ui/fixtures/sample.json 复制而来）。
 struct BundledSampleSnapshotSource: SnapshotSource {
     var bundle: Bundle = .main
     var resourceName = "sample-snapshot"
@@ -32,6 +35,50 @@ struct BundledSampleSnapshotSource: SnapshotSource {
         }
         let data = try Data(contentsOf: url)
         return try ReportDecoder.decode(data)
+    }
+
+    func loadSync() -> UsageReport? {
+        guard let url = bundle.url(forResource: resourceName, withExtension: "json"),
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return try? ReportDecoder.decode(data)
+    }
+
+    func loadWidgetSnapshot(now: Date = Date()) -> WidgetSnapshot? {
+        guard let report = loadSync() else { return nil }
+        // 预览图把示例数据的日期平移到当前时刻，保证小组件库预览始终显示有今日花费与有效额度倒计时。
+        var preview = WidgetSnapshot(report: report, deviceName: "MacBook Pro")
+        let cal = RangeEngine.calendar(timezone: preview.resolvedTimezone)
+        let todayStart = cal.startOfDay(for: now)
+        let shiftedDays: [WidgetDayCost] = preview.days.enumerated().map { idx, item in
+            let offset = -(preview.days.count - 1 - idx)
+            let date = cal.date(byAdding: .day, value: offset, to: todayStart) ?? todayStart
+            return WidgetDayCost(
+                day: RangeEngine.dayString(date, calendar: cal),
+                cost: item.cost,
+                byAgent: item.byAgent,
+                tokens: item.tokens,
+                credits: item.credits
+            )
+        }
+        preview.days = shiftedDays
+        preview.generatedAt = ISO8601DateFormatter().string(from: now)
+        if var windows = preview.quotaWindows {
+            let iso = ISO8601DateFormatter()
+            let fiveReset = iso.string(from: now.addingTimeInterval(2 * 3600 + 15 * 60))
+            let weekReset = iso.string(from: now.addingTimeInterval(4 * 86400 + 6 * 3600))
+            for key in windows.keys {
+                var w = windows[key]!
+                w.weeklyResetsAt = weekReset
+                if w.fiveHourWindowHours != nil || w.fiveHourUsedPercent != nil {
+                    w.fiveHourResetsAt = fiveReset
+                }
+                windows[key] = w
+            }
+            preview.quotaWindows = windows
+        }
+        return preview
     }
 }
 
@@ -54,6 +101,7 @@ final class CloudKitSnapshotSource: SnapshotSource {
     private let database: CKDatabase
     private(set) var lastDeviceName: String?
     private(set) var lastAccountCode: String?
+    private(set) var lastICloudSignedOut = false
 
     init(containerIdentifier: String = SnapshotRecord.containerIdentifier) {
         let container = CKContainer(identifier: containerIdentifier)
@@ -64,6 +112,7 @@ final class CloudKitSnapshotSource: SnapshotSource {
     func load() async throws -> UsageReport? {
         lastDeviceName = nil
         lastAccountCode = nil
+        lastICloudSignedOut = false
 
         let kvsSnapshot = UbiquitousSnapshotStore.load()
         if let kvsSnapshot {
@@ -84,6 +133,7 @@ final class CloudKitSnapshotSource: SnapshotSource {
         }
         guard account == .available else {
             SyncLog.sync.info("fetch skipped: iCloud account status \(Self.accountCode(account), privacy: .public)")
+            lastICloudSignedOut = [.noAccount, .restricted, .temporarilyUnavailable].contains(account)
             if let kvsSnapshot, let payload = kvsSnapshot.payload {
                 SyncLog.sync.info("falling back to KVS snapshot due to unavailable iCloud account")
                 return try decodeReport(payload: payload, deviceName: kvsSnapshot.deviceName)
@@ -100,6 +150,11 @@ final class CloudKitSnapshotSource: SnapshotSource {
             if let kvsSnapshot, let payload = kvsSnapshot.payload {
                 SyncLog.sync.info("falling back to KVS snapshot due to fetchMetadata error")
                 return try decodeReport(payload: payload, deviceName: kvsSnapshot.deviceName)
+            }
+            // 系统里有 Apple 账户但 iCloud 登录已失效（需要重新输入密码）：和没登录一样处理，给出登录提示。
+            if (error as? CKError)?.code == .notAuthenticated {
+                lastICloudSignedOut = true
+                return nil
             }
             throw SnapshotSourceError.cloudKit(error)
         }
@@ -197,9 +252,22 @@ final class CloudKitSnapshotSource: SnapshotSource {
     }
 
     private func fetchMetadata() async throws -> [CKRecord] {
+        try await Self.combinedMetadata(
+            fetchLatest: { try await self.fetchLatestRecord() },
+            fetchQuery: { try await self.fetchMetadataByQuery() }
+        )
+    }
+
+    /// The `latest` record plus whatever the query finds, de-duplicated by record name.
+    static func combinedMetadata(
+        fetchLatest: () async throws -> CKRecord?,
+        fetchQuery: () async throws -> [CKRecord]
+    ) async throws -> [CKRecord] {
         let latestRecord: CKRecord?
+        // A missing `latest` record comes back as nil; anything thrown is a real failure.
+        var latestError: Error?
         do {
-            latestRecord = try await fetchLatestRecord()
+            latestRecord = try await fetchLatest()
             if let latestRecord {
                 SyncLog.sync.info("fetch latest record finished: \(latestRecord.recordID.recordName, privacy: .public)")
             } else {
@@ -208,11 +276,12 @@ final class CloudKitSnapshotSource: SnapshotSource {
         } catch {
             SyncLog.sync.info("fetch latest record failed: \(error.localizedDescription, privacy: .private)")
             latestRecord = nil
+            latestError = error
         }
 
         let queryRecords: [CKRecord]
         do {
-            queryRecords = try await fetchMetadataByQuery()
+            queryRecords = try await fetchQuery()
         } catch let error as CKError {
             if latestRecord != nil {
                 SyncLog.sync.info("query supplementary fetch ignored error: CKError code \(error.code.rawValue, privacy: .public), description \(error.localizedDescription, privacy: .private)")
@@ -223,6 +292,11 @@ final class CloudKitSnapshotSource: SnapshotSource {
             } else {
                 throw error
             }
+        }
+        // Nothing found, but only because the `latest` fetch failed: report that
+        // failure instead of "no snapshot yet".
+        if let latestError, queryRecords.isEmpty {
+            throw latestError
         }
 
         var combined: [CKRecord] = []

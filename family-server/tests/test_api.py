@@ -309,6 +309,35 @@ class TestAPIEndpoint(unittest.TestCase):
         )
         self.assertEqual(status_bob, 200)
 
+    def test_rate_limit_is_per_device_so_a_second_computer_is_accepted(self):
+        def post(dev_id):
+            payload = copy.deepcopy(self.fixture_data)
+            payload["device"] = {"id": dev_id, "name": "PC-" + dev_id[:4], "os": "linux"}
+            status, _, _ = self._api_request(
+                "POST", "/api/report", data=json.dumps(payload).encode("utf-8"),
+                headers={"Authorization": f"Bearer {self.token_alice}"})
+            return status
+
+        self.assertEqual(post("1111111111111111"), 200)
+        self.assertEqual(post("2222222222222222"), 200)
+        self.assertEqual(post("1111111111111111"), 429)
+        with db.get_connection(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT device_id FROM reports WHERE member_id = ?", (self.m_alice,)).fetchall()
+        self.assertEqual(sorted(r[0] for r in rows), ["1111111111111111", "2222222222222222"])
+
+    def test_rate_limit_keeps_a_per_token_ceiling_across_devices(self):
+        statuses = []
+        for i in range(12):
+            payload = copy.deepcopy(self.fixture_data)
+            payload["device"] = {"id": "%016x" % (i + 1), "name": "PC", "os": "linux"}
+            status, _, _ = self._api_request(
+                "POST", "/api/report", data=json.dumps(payload).encode("utf-8"),
+                headers={"Authorization": f"Bearer {self.token_bob}"})
+            statuses.append(status)
+        self.assertEqual(statuses[:10], [200] * 10)
+        self.assertEqual(statuses[10:], [429, 429])
+
     def test_200_stores_device_fields_and_legacy_without_device(self):
         # 1. With device object
         dev_payload = copy.deepcopy(self.fixture_data)
@@ -412,6 +441,42 @@ class TestAPIEndpoint(unittest.TestCase):
                 "SELECT device_id FROM reports WHERE member_id = ? ORDER BY id", (self.m_alice,)
             ).fetchall()
         self.assertEqual([r[0] for r in rows], [f"legacy:{self.m_bob}", ""])
+
+    def test_query_string_is_not_logged(self):
+        self._api_request('GET', '/unknown?token=secret-query-value')
+        self.assertNotIn('secret-query-value', self.log_stream.getvalue())
+
+    def test_rejects_negative_content_length(self):
+        import http.client
+        conn = http.client.HTTPConnection('127.0.0.1', self.api_port, timeout=2)
+        try:
+            conn.request('POST', '/api/report', headers={
+                'Authorization': 'Bearer ' + self.token_alice, 'Content-Length': '-1'})
+            self.assertEqual(conn.getresponse().status, 400)
+        finally:
+            conn.close()
+
+    def test_rejected_payload_does_not_log_supplied_values(self):
+        payload = copy.deepcopy(self.fixture_data)
+        payload['kind'] = 'sensitive-value-123'
+        self._api_request('POST', '/api/report', data=json.dumps(payload).encode(),
+                          headers={'Authorization': 'Bearer ' + self.token_alice})
+        self.assertNotIn('sensitive-value-123', self.log_stream.getvalue())
+
+    def test_revocation_during_report_is_enforced(self):
+        path = self.db_path
+        class RevokingLimiter:
+            def check_and_record(self, key, now=None):
+                with db.get_connection(path) as conn:
+                    db.revoke_member(conn, "Alice")
+                return True, 0
+        self.api_server.RequestHandlerClass.rate_limiter = RevokingLimiter()
+        status, _, _ = self._api_request(
+            "POST", "/api/report", data=json.dumps(self.fixture_data).encode(),
+            headers={"Authorization": "Bearer " + self.token_alice})
+        self.assertEqual(status, 401)
+        with db.get_connection(path) as conn:
+            self.assertIsNone(db.get_member_latest_report(conn, self.m_alice))
 
 
 if __name__ == "__main__":

@@ -33,25 +33,12 @@ struct OverviewView: View {
 
     private var cur: String { report.currency }
 
-    private func calculateWeeklyTokens() -> Int {
-        let calendar = Calendar.current
+    /// 本周 token。报告生成时间比现在旧时按报告那一周算（样本数据 / 过期导出不会显示 0）。
+    private func weeklyTokens() -> Int {
         let now = Date()
-        var components = calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: now)
-        components.weekday = 2
-        components.hour = 0
-        components.minute = 0
-        components.second = 0
-        guard let startOfWeek = calendar.date(from: components) else { return 0 }
-        
-        var totalTokens = 0
-        for project in report.projects {
-            for dayCost in project.byDay {
-                if let date = ReportDates.parseDay(dayCost.day), date >= startOfWeek {
-                    totalTokens += dayCost.tokens
-                }
-            }
-        }
-        return totalTokens
+        let generated = ReportDates.parseTimestamp(report.generatedAt)
+        let reference = WeeklyTokens.reference(now: now, generatedAt: generated)
+        return WeeklyTokens.since(mondayOfWeekContaining: reference, projects: report.projects, calendar: report.heatCalendar)
     }
 
     /// 当前范围内有花费或 token 的所有 agent（按花费降序），用于图例。
@@ -109,12 +96,6 @@ struct OverviewView: View {
                 VStack(alignment: .leading, spacing: Metrics.sectionSpacing) {
                     VStack(alignment: .leading, spacing: 14) {
                         hero(ctx, f, visible: lists.visible, hiddenCount: lists.hidden.count)
-                        // 订阅价值紧挨 hero（cost note 下面、马赛克上面）。始终按各 agent 自己的账期，不跟当前范围走。
-                        if !(report.subscriptions ?? [:]).isEmpty {
-                            SubscriptionValueCard(report: report, panelData: panelData, pinnedQuotaAgent: QuotaCardRoute.agent(in: scrollAnchor),
-                                                  onSetRenewalDay: onSetRenewalDay)
-                                .zIndex(1) // 额度卡浮在下面的马赛克之上
-                        }
                         if lists.visible.contains(where: { $0.cost > 0 }) {
                             MosaicView(projects: lists.visible, currency: cur,
                                        pinnedTile: MosaicCardRoute.index(in: scrollAnchor)) { onSelect(.project($0)) }
@@ -125,6 +106,11 @@ struct OverviewView: View {
                     .zIndex(1) // 悬停卡可以盖到下面的项目列表上
                     projectsSection(visible: lists.visible, hidden: lists.hidden, idle: lists.idle,
                                     isAll: ctx.isAll, legendAgents: legendAgents(in: f))
+                    if !(report.subscriptions ?? [:]).isEmpty {
+                        SubscriptionValueCard(report: report, panelData: panelData, pinnedQuotaAgent: QuotaCardRoute.agent(in: scrollAnchor),
+                                              onSetRenewalDay: onSetRenewalDay)
+                            .zIndex(1)
+                    }
                     modelsSection(f)
                     bucketsSection(f)
                     VStack(alignment: .leading, spacing: 8) {
@@ -200,7 +186,12 @@ struct OverviewView: View {
                     .layoutPriority(0)
             }
             HeroAmount(value: Fmt.money(f.cost, currency: cur)).contentTransition(.numericText())
-            Text(L10n.tr("overview.this_week_tokens", Fmt.tokens(calculateWeeklyTokens())))
+            if f.credits > 0 {
+                Text(L10n.tr("overview.credits_count", Fmt.credits(f.credits)))
+                    .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+                    .hoverTip(L10n.tr("common.credits_help"))
+            }
+            Text(L10n.tr("overview.this_week_tokens", Fmt.tokens(panelData?.weeklyTokens ?? weeklyTokens())))
                 .font(.system(size: 11)).foregroundStyle(.secondary)
             // 一行放下就一行（先 11pt，再 10.5pt）；还放不下就在日期后面换行，不在词中间折。
             ViewThatFits(in: .horizontal) {
@@ -270,7 +261,7 @@ struct OverviewView: View {
             ForEach(Array(visible.enumerated()), id: \.element.id) { i, p in
                 if i > 0 { RowDivider(inset: Metrics.listInset, trailing: Metrics.listInset) }
                 ProjectRow(project: p, currency: cur,
-                           weeks: p.heatWeeks(endingOn: end), agentLabels: labels,
+                           weeks: panelData?.heatWeeks[p.id] ?? p.heatWeeks(endingOn: end, calendar: report.heatCalendar), agentLabels: labels,
                            pinned: pinned.contains(p.id),
                            projectIndex: i,
                            onOpen: { onSelect(.project(p.id)) },
@@ -333,7 +324,7 @@ struct OverviewView: View {
     }
 
     private func modelsSection(_ f: FilteredReport) -> some View {
-        let models = ModelAggregation.aggregate(in: f)
+        let models = panelData?.models ?? ModelAggregation.aggregate(in: f)
         let shown = showAllModels ? models : Array(models.prefix(8))
         return PanelSection(L10n.tr("overview.section.by_model"), flat: true) {
             if models.isEmpty {
@@ -387,6 +378,14 @@ struct OverviewView: View {
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
                 .lineLimit(1)
+            if m.credits > 0 {
+                Text(L10n.tr("overview.credits_count", Fmt.credits(m.credits)))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .hoverTip(L10n.tr("common.credits_help"))
+            }
         }
         .padding(.horizontal, Metrics.listInset)
         .padding(.vertical, 6)
@@ -404,12 +403,14 @@ struct OverviewView: View {
                       desc: L10n.tr("overview.unattributed_desc"),
                       sessions: u.sessions,
                       value: Fmt.money(u.cost, currency: cur),
+                      credits: u.credits > 0 ? L10n.tr("overview.credits_count", Fmt.credits(u.credits)) : nil,
                       action: u.sessionsDetail.isEmpty ? nil : { onSelect(.bucket(.unattributed)) })
             RowDivider(inset: Metrics.listInset, trailing: Metrics.listInset)
             BucketRow(name: L10n.tr("overview.excluded"),
                       desc: L10n.tr("overview.excluded_desc"),
                       sessions: e.sessions,
                       value: Fmt.money(e.cost, currency: cur),
+                      credits: e.credits > 0 ? L10n.tr("overview.credits_count", Fmt.credits(e.credits)) : nil,
                       action: e.sessionsDetail.isEmpty ? nil : { onSelect(.bucket(.excluded)) })
             if b.parseFailed.sessions > 0 {
                 RowDivider(inset: Metrics.listInset, trailing: Metrics.listInset)
@@ -449,18 +450,18 @@ private struct SubscriptionValueCard: View {
 
     var body: some View {
         let now = Date()
-        let cal = Calendar.current
         let defaultRows: [SubscriptionRow]
-        if let pd = panelData, pd.reportGeneratedAt == report.generatedAt, cal.isDate(pd.now, inSameDayAs: now) {
+        if let pd = panelData, pd.canReuseSubscriptionRows(for: report, now: now) {
             defaultRows = pd.subscriptionRows
         } else {
-            defaultRows = SubscriptionValue.rows(of: report)
+            defaultRows = SubscriptionValue.rows(of: report, now: now)
         }
         let order = SubscriptionOrder.parse(subscriptionOrderRaw)
         let orderedRows = SubscriptionOrder.apply(order: order, to: defaultRows)
         let effectivePinnedAgent = userPinnedAgent ?? effectiveRoutePinnedAgent
         let autoExpandForPinned = effectivePinnedAgent != nil && orderedRows.contains(where: { $0.agent == effectivePinnedAgent })
-        let visibleRows = SubscriptionOrder.visible(orderedRows, expanded: isExpanded || autoExpandForPinned, limit: 3)
+        let showsAll = SubscriptionOrder.showsAllRows(userExpanded: isExpanded, autoExpanded: autoExpandForPinned)
+        let visibleRows = SubscriptionOrder.visible(orderedRows, expanded: showsAll, limit: 3)
 
         return PanelSection(L10n.tr("overview.section.subscription_value"), flat: true) {
             VStack(alignment: .leading, spacing: 0) {
@@ -493,10 +494,16 @@ private struct SubscriptionValueCard: View {
                 if orderedRows.count > 3 {
                     RowDivider(inset: Metrics.listInset, trailing: Metrics.listInset)
                     Button {
-                        withAnimation(.easeOut(duration: 0.15)) { isExpanded.toggle() }
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            if autoExpandForPinned && !isExpanded {
+                                dismissedRouteAgent = pinnedQuotaAgent
+                            } else {
+                                isExpanded.toggle()
+                            }
+                        }
                     } label: {
                         HStack(spacing: 4) {
-                            Text(isExpanded
+                            Text(showsAll
                                 ? L10n.tr("overview.subscription_value.show_less")
                                 : L10n.tr("overview.subscription_value.show_more", orderedRows.count - 3))
                                 .font(.system(size: 10.5))
@@ -778,6 +785,15 @@ struct ProjectRow: View {
                             Badge(text: L10n.tr("overview.badge.local"), help: L10n.tr("overview.badge.local_help"))
                         }
                         Spacer(minLength: 8)
+                        if project.credits > 0 {
+                            // credits 放在金额旁边，不挤进副标题（副标题会被截断）。
+                            Text(L10n.tr("overview.credits_count", Fmt.credits(project.credits)))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .hoverTip(L10n.tr("common.credits_help"))
+                        }
                         Text(Fmt.money(project.cost, currency: currency))
                             .font(.system(size: 12.5, weight: .medium, design: .rounded).monospacedDigit())
                             .lineLimit(1)
@@ -879,6 +895,7 @@ struct BucketRow: View {
     let desc: String
     let sessions: Int
     let value: String
+    var credits: String? = nil
     let action: (() -> Void)?
 
     var body: some View {
@@ -890,6 +907,10 @@ struct BucketRow: View {
                     .font(.system(size: 10.5)).foregroundStyle(.secondary).monospacedDigit()
                 Text(value).font(.system(size: 12, weight: .medium, design: .rounded)).monospacedDigit()
                     .frame(minWidth: 52, alignment: .trailing)
+                if let credits {
+                    Text(credits).font(.system(size: 10.5)).foregroundStyle(.secondary).monospacedDigit()
+                        .hoverTip(L10n.tr("common.credits_help"))
+                }
             }
             Text(desc).font(.system(size: 10)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

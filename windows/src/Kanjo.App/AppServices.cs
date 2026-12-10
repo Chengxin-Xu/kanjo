@@ -5,6 +5,13 @@ using Kanjo.Core;
 
 namespace Kanjo.App;
 
+/// <summary>设置页里按 agent 写配置的那几类动作（错误按「类别 + agent」记住）。</summary>
+public enum ConfigWriteKind
+{
+    QuotaReset,
+    Subscription,
+}
+
 /// <summary>
 /// 应用服务容器：设置、数据源（--data / CLI）、磁盘报告、配置写入、家庭上报 / 发布，
 /// 以及后台刷新的编排（文件监听 / 兜底定时器 / 电源事件 / 面板打开）。
@@ -13,8 +20,38 @@ namespace Kanjo.App;
 public sealed class AppServices
 {
     private readonly object _refreshLock = new();
+    private readonly Dictionary<string, string> _pendingAntigravityAccountPlans = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _writingAntigravityEmails = new(StringComparer.Ordinal);
     private int _generation;
+    private CancellationTokenSource? _refreshCancellation;
     private IReportCommandRunner? _reportRunner;
+
+    /// <summary>还没写进 overrides.json 的 Antigravity 账号套餐选择（email → plan key）。</summary>
+    public IReadOnlyDictionary<string, string> PendingAntigravityAccountPlans => _pendingAntigravityAccountPlans;
+
+    /// <summary>最近一次 Antigravity 账号套餐写入失败（设置行展示）。</summary>
+    public string? AccountPlanError { get; private set; }
+
+    private readonly Dictionary<(ConfigWriteKind, string), string> _configWriteErrors = new();
+
+    /// <summary>
+    /// 某一行最近一次配置写入失败的信息。记在这里而不是行上：失败后的 <see cref="NotifyChanged"/>
+    /// 会让设置页重建所有行，行自己的字段留不住（和 <see cref="AccountPlanError"/> 同理）。
+    /// </summary>
+    public string? ConfigWriteError(ConfigWriteKind kind, string agent)
+    {
+        lock (_configWriteErrors) return _configWriteErrors.GetValueOrDefault((kind, agent));
+    }
+
+    /// <summary>记下（或用 null 清掉）某一行的配置写入错误。</summary>
+    public void RecordConfigWriteError(ConfigWriteKind kind, string agent, string? error)
+    {
+        lock (_configWriteErrors)
+        {
+            if (error is null) _configWriteErrors.Remove((kind, agent));
+            else _configWriteErrors[(kind, agent)] = error;
+        }
+    }
 
     public AppSettings Settings { get; }
     public string[] Arguments { get; }
@@ -71,11 +108,13 @@ public sealed class AppServices
     public AppServices(AppSettings settings, string[] arguments, string? cacheDirectory = null,
         IBackgroundScheduler? timers = null, ILogWatcherFactory? watcherFactory = null,
         IPowerMonitor? powerMonitor = null, IEnumerable<string>? logPathsFallback = null,
-        IFamilyTokenStorage? familyTokens = null)
+        IFamilyTokenStorage? familyTokens = null, IDiskSource? diskSource = null,
+        Func<CancellationToken, UsageReport>? loadCliReport = null)
     {
         Settings = settings;
         Arguments = arguments;
         CacheDirectory = cacheDirectory;
+        _loadCliReport = loadCliReport;
         L10n.Store = settings;
         DataOverride = DefaultPaths.DataOverride(arguments, AppSettings.ReadEnvironment());
         DiskDataOverride = DefaultPaths.DiskDataOverride(arguments);
@@ -83,19 +122,18 @@ public sealed class AppServices
         SnapshotMode = arguments.Contains("--snapshot") ||
                        arguments.Any(a => a.StartsWith("--snapshot=", StringComparison.Ordinal));
 
-        Config = new ConfigDataSource(BuildRunner)
+        Config = new ConfigDataSource(() => BuildRunner())
         {
             // 后台回调切回 UI 线程（设置页预热档位表用）。
             CompletionDispatcher = DispatchAction,
         };
-        Disk = new DiskStore(MakeDiskSource,
+        Disk = new DiskStore(diskSource is null ? MakeDiskSource : _ => (diskSource, "test"),
             DiskDataOverride is null ? new DiskReportCache(cacheDirectory) : null);
-        Disk.Changed += NotifyChanged;
         Family = new FamilyReportStore(settings, familyTokens ?? NewTokenStorage(), () => ReportRunnerOrNull(),
             NoNetworkReason);
         Publish = new PublishStore(settings, () => ReportRunnerOrNull(), NoNetworkReason);
-        Family.Activity.Changed += NotifyChanged;
-        Publish.Activity.Changed += NotifyChanged;
+        // 磁盘扫描、家庭上报、发布进度都不走 Changed：那会把当前页拆掉重建。
+        // 磁盘页和设置页各自订阅自己要看的事件；底栏只跟 Disk.Changed 改状态文字。
 
         var scheduler = timers ?? ThreadPoolBackgroundScheduler.Shared;
         Background = new RefreshEngine(scheduler, null,
@@ -132,6 +170,11 @@ public sealed class AppServices
 
     /// <summary>订阅卡是否展开（「Show N more」开关；批次 2 起是页面本地状态，保留给截图 / 兼容）。</summary>
     public bool SubscriptionCardExpanded { get; set; }
+
+    /// <summary>
+    /// 额度钉选自动展开后用户点了「收起」的 agent；存在服务上，因为总览页会随 Changed 整页重建。
+    /// </summary>
+    public string? DismissedQuotaRouteAgent { get; set; }
 
     /// <summary>「+N more」模型的展开状态（总览页本地状态）。</summary>
     public bool ModelsExpanded { get; set; }
@@ -211,8 +254,12 @@ public sealed class AppServices
         Background.BeginRefresh();
         DiskPrefetch.Cancel();
         int generation;
+        CancellationTokenSource cancellation;
         lock (_refreshLock)
         {
+            _refreshCancellation?.Cancel();
+            cancellation = new CancellationTokenSource();
+            _refreshCancellation = cancellation;
             generation = ++_generation;
             IsLoading = true;
         }
@@ -222,7 +269,7 @@ public sealed class AppServices
         var superseded = false;
         try
         {
-            loaded = LoadReport();
+            loaded = LoadReport(cancellation.Token);
             lock (_refreshLock)
             {
                 if (generation != _generation)
@@ -233,6 +280,7 @@ public sealed class AppServices
                 {
                     Report = loaded;
                     Error = null;
+                    ReconcilePendingAccountPlans(loaded);
                 }
             }
         }
@@ -249,6 +297,8 @@ public sealed class AppServices
         {
             lock (_refreshLock)
             {
+                if (ReferenceEquals(_refreshCancellation, cancellation)) _refreshCancellation = null;
+                cancellation.Dispose();
                 if (!superseded)
                 {
                     LastRefresh = DateTimeOffset.UtcNow;
@@ -278,10 +328,70 @@ public sealed class AppServices
             Report = LoadReport();
             Error = null;
             LastRefresh = DateTimeOffset.UtcNow;
+            ReconcilePendingAccountPlans(Report);
         }
         catch (Exception e)
         {
             Error = e is DataSourceError d ? d.Message : e.Message;
+        }
+    }
+
+    /// <summary>
+    /// 记下选择并立刻更新 UI；后台写入 <c>antigravity_accounts.&lt;email&gt;.plan</c>。
+    /// <paramref name="plan"/> 为 null / "" / "none" 时写入显式 none。
+    /// </summary>
+    public void SetAntigravityAccountPlan(string email, string? plan)
+    {
+        if (!CanEditSubscriptions) return;
+        var normEmail = email.Trim().ToLowerInvariant();
+        var key = AntigravityAggregation.NormalizedPlanKey(plan);
+        lock (_pendingAntigravityAccountPlans) _pendingAntigravityAccountPlans[normEmail] = key;
+        AccountPlanError = null;
+        var writePlan = key.Length == 0 ? "none" : key;
+        NotifyChanged();
+        Task.Run(() =>
+        {
+            lock (_writingAntigravityEmails) _writingAntigravityEmails.Add(normEmail);
+            try
+            {
+                Config.SetAntigravityAccountPlan(normEmail, writePlan);
+                Refresh();
+            }
+            catch (Exception e)
+            {
+                lock (_pendingAntigravityAccountPlans)
+                {
+                    if (_pendingAntigravityAccountPlans.GetValueOrDefault(normEmail) == key)
+                    {
+                        _pendingAntigravityAccountPlans.Remove(normEmail);
+                    }
+                }
+                AccountPlanError = e.Message;
+            }
+            finally
+            {
+                lock (_writingAntigravityEmails) _writingAntigravityEmails.Remove(normEmail);
+                NotifyChanged();
+            }
+        });
+    }
+
+    private void ReconcilePendingAccountPlans(UsageReport? report)
+    {
+        if (_pendingAntigravityAccountPlans.Count == 0 ||
+            report?.AntigravityAccounts?.Accounts is not { } accounts)
+        {
+            return;
+        }
+        HashSet<string> busy;
+        lock (_writingAntigravityEmails) busy = [.. _writingAntigravityEmails];
+        var remaining = AntigravityAggregation.RemainingPending(
+            _pendingAntigravityAccountPlans, accounts, busy);
+        if (remaining.Count == _pendingAntigravityAccountPlans.Count) return;
+        lock (_pendingAntigravityAccountPlans)
+        {
+            _pendingAntigravityAccountPlans.Clear();
+            foreach (var (k, v) in remaining) _pendingAntigravityAccountPlans[k] = v;
         }
     }
 
@@ -395,7 +505,12 @@ public sealed class AppServices
     /// <summary>当前数据源的可读描述（和 Mac 的 <c>makeSource</c> 文案一致，出错时也能显示）。</summary>
     public string DescribeSource()
     {
-        if (DataOverride is { } path) return $"File (--data): {path}";
+        if (DataOverride is { } path)
+        {
+            // 截图模式只露文件名：完整路径会随生成目录变化，还会把开发机的目录写进公开截图。
+            var shown = SnapshotMode ? Path.GetFileName(path) : path;
+            return $"File (--data): {shown}";
+        }
         var kind = SourceResolution.Resolve(Settings.GetString(SettingsKeys.SourceKind));
         if (kind == SourceKind.File)
         {
@@ -418,7 +533,9 @@ public sealed class AppServices
         return $"Command: {command}" + (cwd is null ? "" : $" (in {cwd})");
     }
 
-    private UsageReport LoadReport()
+    private readonly Func<CancellationToken, UsageReport>? _loadCliReport;
+
+    private UsageReport LoadReport(CancellationToken cancellationToken = default)
     {
         SourceDescription = DescribeSource();
         if (DataOverride is { } path)
@@ -433,15 +550,16 @@ public sealed class AppServices
             return new FileDataSource(SourceResolution.FileFor(Settings.GetString(SettingsKeys.FilePath))).Load();
         }
 
-        return BuildRunner().Export();
+        return _loadCliReport?.Invoke(cancellationToken) ?? BuildRunner(cancellationToken).Export();
     }
 
-    public CliRunner BuildRunner()
+    public CliRunner BuildRunner(CancellationToken cancellationToken = default)
     {
         var configuredDir = Settings.Str(SettingsKeys.CliWorkingDirectory, SettingsDefaults.CliWorkingDirectory).Trim();
         return new CliRunner
         {
             WorkingDirectory = configuredDir.Length == 0 ? null : configuredDir,
+            CancellationToken = cancellationToken,
         };
     }
 
@@ -530,7 +648,7 @@ public sealed class AppServices
 }
 
 /// <summary>`kanjo disk --json --max-age 21600 [--rescan]` / `disk clean` 的数据源。</summary>
-public sealed class CliCliDiskSource : IDiskSource
+public sealed class CliCliDiskSource : ICancellableDiskSource
 {
     private readonly CliRunner _runner;
     private readonly bool _rescan;
@@ -545,6 +663,10 @@ public sealed class CliCliDiskSource : IDiskSource
         ? _runner.Disk(rescan: true)
         : _runner.Disk(maxAge: TimeSpan.FromHours(6));
 
-    public CleanResult Clean(IReadOnlyList<string> ids, string? olderThan, bool confirmed) =>
-        _runner.DiskClean(ids, olderThan, confirmed);
+    public DiskReport Load(CancellationToken cancellationToken) => _rescan
+        ? _runner.Disk(rescan: true, cancellationToken: cancellationToken)
+        : _runner.Disk(maxAge: TimeSpan.FromHours(6), cancellationToken: cancellationToken);
+
+    public CleanResult Clean(IReadOnlyList<string> ids, string? olderThan, bool confirmed, IReadOnlyList<string>? onlyPaths = null) =>
+        _runner.DiskClean(ids, olderThan, confirmed, onlyPaths);
 }

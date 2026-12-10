@@ -6,6 +6,7 @@ public struct AgentModelRow: Equatable, Identifiable {
     public var agent: String
     public var tokens: Tokens
     public var cost: Double
+    public var credits: Double
     public var estimated: Bool
     public var cacheHitRate: Double?
     public var perf: PerfSummary?
@@ -45,6 +46,8 @@ public struct AgentSummaryRow: Equatable, Identifiable {
     public var tokenBreakdown: Tokens
     public var cacheHitRate: Double?
     public var cost: Double
+    /// 范围内消耗的 credits（按 credits 计费的 agent 才有非 0 值）。
+    public var credits: Double
     /// 在当前范围内所有活跃 agent 总 token 中的占比（全部行之和 = 1.0）。
     public var share: Double
     public var subscription: Subscription?
@@ -64,12 +67,20 @@ public struct AgentSummaryRow: Equatable, Identifiable {
 /// Agent 视图顶部汇总与行列表。
 public struct AgentSummaryReport: Equatable {
     public var totalCost: Double
+    public var totalCredits: Double
     public var totalTokens: Int
     public var rows: [AgentSummaryRow]
 }
 
 /// 按 agent 聚合当前范围内的用量、额度窗口、性能样本与项目流向（纯函数，无 SwiftUI 依赖）。
 public enum AgentSummary {
+    public static func quotaReference(report: UsageReport, now: Date, isSnapshot: Bool) -> Date {
+        guard isSnapshot, let windows = report.quotaWindows, !windows.isEmpty,
+              windows.values.allSatisfy({ (ReportDates.parseTimestamp($0.weeklyResetsAt) ?? .distantPast) <= now }) else { return now }
+        let resets = windows.values.compactMap { $0.fiveHourResetsAt.flatMap(ReportDates.parseTimestamp) }
+        return resets.min().map { $0.addingTimeInterval(-6660) } ?? ReportDates.parseTimestamp(report.generatedAt) ?? now
+    }
+
     /// 缓存命中率：cache_read ÷ (input + cache_read)；分母为 0 时返回 nil。
     public static func cacheHitRate(for tokens: Tokens) -> Double? {
         let denom = tokens.input + tokens.cacheRead
@@ -81,10 +92,13 @@ public enum AgentSummary {
         report: UsageReport,
         filtered: FilteredReport,
         now: Date = Date(),
-        quotaNow: Date? = nil
+        quotaNow: Date? = nil,
+        cycleUsage: CycleUsage? = nil,
+        models: [ModelCost]? = nil
     ) -> AgentSummaryReport {
         var agentCost: [String: Double] = [:]
         var agentTokens: [String: Int] = [:]
+        var agentCredits: [String: Double] = [:]
         var agentLabels = report.agentLabels
 
         // 1. 从项目（按日过滤后）汇总每个 agent 的花费与 token
@@ -92,6 +106,7 @@ public enum AgentSummary {
             for a in fp.byAgent {
                 agentCost[a.agent, default: 0] += a.cost
                 agentTokens[a.agent, default: 0] += a.tokens.total
+                agentCredits[a.agent, default: 0] += a.credits
                 if agentLabels[a.agent] == nil || agentLabels[a.agent] == a.agent {
                     agentLabels[a.agent] = a.label
                 }
@@ -101,17 +116,19 @@ public enum AgentSummary {
         // 2. 从 unattributed / excluded 桶中补齐对应 agent 的花费与 token
         let bucketSessions = filtered.unattributed.sessionsDetail + filtered.excluded.sessionsDetail
         for s in bucketSessions {
-            let (c, t) = filtered.spec.inRangeCostAndTokens(for: s)
+            let (c, t, cr) = filtered.spec.inRangeCostAndTokens(for: s)
             agentCost[s.agent, default: 0] += c
             agentTokens[s.agent, default: 0] += t
+            agentCredits[s.agent, default: 0] += cr
             if agentLabels[s.agent] == nil || agentLabels[s.agent] == s.agent {
-                agentLabels[s.agent] = s.label
+                // 会话的 label 可能是来源名（如 Antigravity 的 "agy" / "Antigravity App"），agent 行优先用 agent 的显示名
+                agentLabels[s.agent] = AgentColors.defaultLabels[s.agent] ?? s.label
             }
         }
 
-        // 3. 隐藏范围内 0 token 的 agent；按 tokens 降序（平局按花费降序、agent 升序）
-        let activeAgents = agentTokens.keys
-            .filter { (agentTokens[$0] ?? 0) > 0 }
+        // 3. 隐藏范围内 0 token 且 0 credits 的 agent；按 tokens 降序（平局按花费降序、agent 升序）
+        let activeAgents = Set(agentTokens.keys).union(agentCredits.keys)
+            .filter { (agentTokens[$0] ?? 0) > 0 || (agentCredits[$0] ?? 0) > 0 }
             .sorted { a, b in
                 let ta = agentTokens[a] ?? 0
                 let tb = agentTokens[b] ?? 0
@@ -125,13 +142,13 @@ public enum AgentSummary {
         let totalActiveTokens = activeAgents.reduce(0) { $0 + (agentTokens[$1] ?? 0) }
 
         // 4. 预先准备跨行共享的数据（避免重复全量计算）
-        let allModels = ModelAggregation.aggregate(in: filtered)
+        let allModels = models ?? ModelAggregation.aggregate(in: filtered)
         var modelsByAgent: [String: [ModelCost]] = [:]
         for m in allModels {
             modelsByAgent[m.agent, default: []].append(m)
         }
 
-        let cycleUsage = SubscriptionValue.cycleUsage(of: report, now: now)
+        let cycleUsage = cycleUsage ?? SubscriptionValue.cycleUsage(of: report, now: now)
         let tz = RangeEngine.timezone(of: report)
         let exactBreakdowns = exactAllTimeBreakdowns(report: report)
         let inRangeSessionsByAgent = collectInRangeSessions(filtered: filtered)
@@ -187,6 +204,7 @@ public enum AgentSummary {
                 tokenBreakdown: breakdown,
                 cacheHitRate: cacheHitRate(for: breakdown),
                 cost: cost,
+                credits: agentCredits[agent] ?? 0,
                 share: share,
                 subscription: sub,
                 multiplier: multiplier,
@@ -202,6 +220,7 @@ public enum AgentSummary {
 
         return AgentSummaryReport(
             totalCost: filtered.cost,
+            totalCredits: filtered.credits,
             totalTokens: filtered.tokens,
             rows: rows
         )
@@ -249,7 +268,7 @@ public enum AgentSummary {
         var wThinking = 0.0
 
         for s in inRangeSessions {
-            let (_, t) = spec.inRangeCostAndTokens(for: s)
+            let (_, t, _) = spec.inRangeCostAndTokens(for: s)
             guard t > 0 else { continue }
             let denom = Double(max(s.tokens.input + s.tokens.output + s.tokens.cacheRead + s.tokens.cacheWrite, s.tokens.total))
             guard denom > 0 else { continue }
@@ -317,6 +336,7 @@ public enum AgentSummary {
                 agent: m.agent,
                 tokens: m.tokens,
                 cost: m.cost,
+                credits: m.credits,
                 estimated: m.estimated,
                 cacheHitRate: cacheHitRate(for: m.tokens),
                 perf: perfByModel[m.model]
@@ -336,12 +356,13 @@ public enum AgentSummary {
         return (top, others)
     }
 
-    private static func buildProjectShares(
+    static func buildProjectShares(
         agent: String,
-        projects: [FilteredProject]
+        projects: [FilteredProject],
+        excluding hidden: Set<String> = []
     ) -> (top: [AgentProjectShare], others: AgentProjectOthers?) {
         var raw: [(id: String, name: String, cost: Double)] = []
-        for fp in projects {
+        for fp in projects where !hidden.contains(fp.id) {
             if let a = fp.byAgent.first(where: { $0.agent == agent }), a.cost > 0 {
                 raw.append((id: fp.id, name: fp.project.name, cost: a.cost))
             }

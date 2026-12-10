@@ -87,7 +87,9 @@ struct QuotaBarRow: View {
                         Capsule().fill(Color.primary.opacity(0.08))
                         Capsule()
                             .fill(tint(for: percent))
-                            .frame(width: max(0, geo.size.width * CGFloat(percent / 100)))
+                            .frame(width: LayoutMath.barWidth(available: geo.size.width,
+                                                              fraction: percent / 100,
+                                                              minWidth: 0))
                     }
                 }
                 .frame(height: 6)
@@ -119,6 +121,7 @@ struct QuotaBarRow: View {
 struct ProjectRowView: View {
     let project: Project
     let currency: String
+    var showsChevron = true
 
     var body: some View {
         HStack(spacing: 10) {
@@ -140,9 +143,12 @@ struct ProjectRowView: View {
                 .font(.subheadline.weight(.semibold))
                 .monospacedDigit()
                 .lineLimit(1)
-            Image(systemName: "chevron.right")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.tertiary)
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
@@ -150,12 +156,16 @@ struct ProjectRowView: View {
     }
 
     private var detail: String {
-        let tokens = L10n.tr("overview.tokens_count", Fmt.tokens(project.tokens.total))
-        guard project.sessions > 0 else { return tokens }
-        let sessions = project.sessions == 1
-            ? L10n.tr("overview.count.session.singular", project.sessions)
-            : L10n.tr("overview.count.session.plural", project.sessions)
-        return "\(tokens) · \(sessions)"
+        var parts = [L10n.tr("overview.tokens_count", Fmt.tokens(project.tokens.total))]
+        if project.sessions > 0 {
+            parts.append(project.sessions == 1
+                ? L10n.tr("overview.count.session.singular", project.sessions)
+                : L10n.tr("overview.count.session.plural", project.sessions))
+        }
+        if project.credits > 0 {
+            parts.append(L10n.tr("overview.credits_count", Fmt.credits(project.credits)))
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -180,6 +190,12 @@ struct ModelRowView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
+            if model.credits > 0 {
+                Text(L10n.tr("overview.credits_count", Fmt.credits(model.credits)))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
             Text(Fmt.money(model.cost, currency: currency))
                 .font(.subheadline.weight(.medium))
                 .monospacedDigit()

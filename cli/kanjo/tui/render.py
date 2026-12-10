@@ -224,8 +224,18 @@ class Canvas:
             for _ in range(self.height)
         ]
 
+    def _clear_wide_at(self, x: int, y: int) -> None:
+        if not (0 <= y < self.height and 0 <= x < self.width):
+            return
+        row = self.grid[y]
+        if row[x].char == "" and x > 0:
+            row[x - 1] = Cell()
+        elif char_width(row[x].char) == 2 and x + 1 < self.width:
+            row[x + 1] = Cell()
+
     def set_cell(self, x: int, y: int, char: str, style: Style = Style()) -> None:
         if 0 <= y < self.height and 0 <= x < self.width:
+            self._clear_wide_at(x, y)
             self.grid[y][x] = Cell(char, style)
 
     def draw_text(self, x: int, y: int, text: str, style: Style = Style(),
@@ -247,6 +257,9 @@ class Canvas:
             if cur_x + cw > limit:
                 break
             if cur_x >= 0:
+                self._clear_wide_at(cur_x, y)
+                if cw == 2:
+                    self._clear_wide_at(cur_x + 1, y)
                 self.grid[y][cur_x] = Cell(ch, style)
                 if cw == 2 and cur_x + 1 < limit:
                     # Second column of wide character is a continuation cell
@@ -258,7 +271,7 @@ class Canvas:
                   style: Style = Style()) -> None:
         for cy in range(max(0, y), min(self.height, y + h)):
             for cx in range(max(0, x), min(self.width, x + w)):
-                self.grid[cy][cx] = Cell(char, style)
+                self.set_cell(cx, cy, char, style)
 
     def draw_hline(self, x: int, y: int, w: int, char: str = "─",
                    style: Style = Style()) -> None:
@@ -267,6 +280,9 @@ class Canvas:
             cur_x = x
             while cur_x < x + w and cur_x + cw <= self.width:
                 if cur_x >= 0:
+                    self._clear_wide_at(cur_x, y)
+                    if cw == 2:
+                        self._clear_wide_at(cur_x + 1, y)
                     self.grid[y][cur_x] = Cell(char, style)
                     if cw == 2 and cur_x + 1 < self.width:
                         self.grid[y][cur_x + 1] = Cell("", style)
@@ -343,6 +359,8 @@ class TUIState:
     status_until: float = 0.0
     is_stale: bool = False
     last_generated_at_str: str = ""
+    # Error of the last failed refresh while no report has loaded yet.
+    load_error: str = ""
 
 
 SPINNER_CHARS = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -586,7 +604,8 @@ def _draw_compact_meters(canvas: Canvas, y: int, meters: List[SubscriptionMeter]
         canvas.draw_text(2, y, truncate_str(body, max(0, width - 2)), Style())
         y += 1
     if add_more:
-        canvas.draw_text(0, y, f"+{add_more} more", Style(dim=True), max_width=width)
+        more_txt = t("more", state.lang, count=add_more)
+        canvas.draw_text(0, y, more_txt, Style(dim=True), max_width=width)
         y += 1
     return y
 
@@ -661,16 +680,26 @@ def render_ui(
             if idx < len(RANGE_TABS) - 1:
                 cur_x = canvas.draw_text(cur_x, 0, " ", Style())
 
-        spin = ASCII_SPINNER[state.spinner_frame % len(ASCII_SPINNER)] if state.ascii_mode else SPINNER_CHARS[state.spinner_frame % len(SPINNER_CHARS)]
-        right_str = f"{spin} {t('loading', state.lang)}"
-        rw = str_width(right_str)
-        if width - rw > cur_x + 1:
-            canvas.draw_text(width - rw, 0, right_str, Style(fg="yellow"))
+        load_failed = bool(state.load_error) and not state.is_scanning
+        if not load_failed:
+            spin = ASCII_SPINNER[state.spinner_frame % len(ASCII_SPINNER)] if state.ascii_mode else SPINNER_CHARS[state.spinner_frame % len(SPINNER_CHARS)]
+            right_str = f"{spin} {t('loading', state.lang)}"
+            rw = str_width(right_str)
+            if width - rw > cur_x + 1:
+                canvas.draw_text(width - rw, 0, right_str, Style(fg="yellow"))
 
-        load_msg = t("loading", state.lang)
         ly = height // 2
-        lx = max(0, (width - str_width(load_msg)) // 2)
-        canvas.draw_text(lx, ly, load_msg, Style(bold=True, fg="cyan"))
+        if load_failed:
+            err_msg = truncate_str(t("refresh.error", state.lang, error=state.load_error), width)
+            lx = max(0, (width - str_width(err_msg)) // 2)
+            canvas.draw_text(lx, ly, err_msg, Style(bold=True, fg="red"))
+            hint = truncate_str(t("loading.retry_hint", state.lang), width)
+            hx = max(0, (width - str_width(hint)) // 2)
+            canvas.draw_text(hx, ly + 1, hint, Style(dim=True))
+        else:
+            load_msg = t("loading", state.lang)
+            lx = max(0, (width - str_width(load_msg)) // 2)
+            canvas.draw_text(lx, ly, load_msg, Style(bold=True, fg="cyan"))
 
         bar_y = height - 1
         canvas.fill_rect(0, bar_y, width, 1, " ", Style())

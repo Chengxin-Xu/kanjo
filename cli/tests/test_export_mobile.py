@@ -1,7 +1,6 @@
 """`kanjo export --mobile`: the trimmed phone snapshot (CONTRACT.md section 11)."""
 
 import gzip
-import hashlib
 import json
 import os
 import shutil
@@ -20,11 +19,11 @@ CLI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MOBILE_TOP_LEVEL = {"schema_version", "generated_at", "generated_by", "timezone", "currency",
                     "cost_note", "quota_windows", "subscriptions", "totals", "projects", "buckets",
                     "mobile"}
-MOBILE_PROJECT_KEYS = {"id", "name", "cost", "tokens", "sessions", "first_active", "last_active",
-                       "by_agent", "by_model", "by_day", "sessions_detail"}
-MOBILE_BUCKET_KEYS = {"cost", "tokens", "sessions", "first_active", "last_active", "sessions_detail"}
+MOBILE_PROJECT_KEYS = {"id", "name", "cost", "credits", "tokens", "sessions", "first_active", "last_active",
+                       "by_agent", "by_model", "by_day", "by_model_by_day", "sessions_detail"}
+MOBILE_BUCKET_KEYS = {"cost", "credits", "tokens", "sessions", "first_active", "last_active", "by_model_by_day", "sessions_detail"}
 DROP_PROJECT_KEYS = {"config", "paths", "remote", "path_missing", "by_branch"}
-SLIM_SESSION_KEYS = {"agent", "started", "ended", "cost", "tokens", "models"}
+SLIM_SESSION_KEYS = {"agent", "started", "ended", "cost", "credits", "tokens", "models"}
 
 
 class MobileDocumentTest(unittest.TestCase):
@@ -65,14 +64,22 @@ class MobileDocumentTest(unittest.TestCase):
         self.assertNotIn("account", mob["subscriptions"]["claude"])
         self.assertNotIn("@", json.dumps(mob["subscriptions"]))
 
+    def test_quota_account_identifiers_are_removed(self):
+        doc = dict(self.full)
+        doc["quota_windows"] = {"antigravity": {"email": "alice@example.com", "user_email": "alice@example.com", "weekly_used_percent": 42}}
+        payload = json.dumps(mobile_document(doc))
+        self.assertNotIn("alice", payload.lower())
+        self.assertNotIn("example.com", payload.lower())
+
     def test_projects_keep_only_phone_fields(self):
         self.assertEqual(len(self.mobile["projects"]), len(self.full["projects"]))
         for mobile_project, full_project in zip(self.mobile["projects"], self.full["projects"]):
             self.assertEqual(set(mobile_project), MOBILE_PROJECT_KEYS)
             self.assertFalse(DROP_PROJECT_KEYS & set(mobile_project))
-            self.assertEqual(mobile_project["id"], full_project["id"])
+            self.assertNotIn(full_project["id"], json.dumps(mobile_project))
             self.assertEqual(mobile_project["name"], full_project["name"])
             self.assertEqual(mobile_project["cost"], full_project["cost"])
+            self.assertEqual(mobile_project["credits"], full_project["credits"])
             self.assertEqual(mobile_project["tokens"], full_project["tokens"])
             self.assertEqual(mobile_project["sessions"], full_project["sessions"])
             self.assertEqual(mobile_project["first_active"], full_project["first_active"])
@@ -80,6 +87,7 @@ class MobileDocumentTest(unittest.TestCase):
             self.assertEqual(mobile_project["by_agent"], full_project["by_agent"])
             self.assertEqual(mobile_project["by_model"], full_project["by_model"])
             self.assertEqual(mobile_project["by_day"], full_project["by_day"])
+            self.assertEqual(mobile_project["by_model_by_day"], full_project["by_model_by_day"])
             self.assertEqual(len(mobile_project["sessions_detail"]),
                              len(full_project["sessions_detail"]))
             for slim, full in zip(mobile_project["sessions_detail"], full_project["sessions_detail"]):
@@ -89,8 +97,19 @@ class MobileDocumentTest(unittest.TestCase):
                 self.assertEqual(slim["started"], full["started"])
                 self.assertEqual(slim["ended"], full["ended"])
                 self.assertEqual(slim["cost"], full["cost"])
+                self.assertEqual(slim["credits"], full["credits"])
                 self.assertEqual(slim["tokens"]["total"], full["tokens"]["total"])
                 self.assertEqual(slim["models"], full["models"])
+
+    def test_model_days_allowlist_and_legacy_snapshot(self):
+        doc = self.full.copy()
+        project = self.full["projects"][0].copy()
+        row = dict(project["by_model_by_day"][0], cwd="/Users/alice/private")
+        doc["projects"] = [dict(project, by_model_by_day=[row])]
+        self.assertNotIn("cwd", mobile_document(doc)["projects"][0]["by_model_by_day"][0])
+        del project["by_model_by_day"]
+        doc["projects"] = [project]
+        self.assertNotIn("by_model_by_day", mobile_document(doc)["projects"][0])
 
     def test_buckets_are_summaries_only(self):
         buckets = self.mobile["buckets"]
@@ -132,8 +151,7 @@ class MobileDocumentTest(unittest.TestCase):
         self.assertEqual([p["name"] for p in hidden["projects"]],
                          ["Project %d" % i for i in range(1, len(self.full["projects"]) + 1)])
         self.assertEqual([p["id"] for p in hidden["projects"]],
-                         [hashlib.sha256(p["id"].encode("utf-8")).hexdigest()[:12]
-                          for p in self.full["projects"]])
+                         ["project-%d" % i for i in range(1, len(self.full["projects"]) + 1)])
         self.assertEqual([p["cost"] for p in hidden["projects"]],
                          [p["cost"] for p in self.full["projects"]])
         self.assertEqual(len({p["id"] for p in hidden["projects"]}), len(hidden["projects"]))

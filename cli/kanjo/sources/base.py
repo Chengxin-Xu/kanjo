@@ -9,16 +9,18 @@ import posixpath
 import re
 import shutil
 import sqlite3
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Dict, Iterable, List, Optional
 
 from .. import winsupport
 
 AGENT_LABELS = {
     "claude": "Claude Code",
-    "antigravity": "Antigravity CLI",
+    "antigravity": "Antigravity",
     "codex": "Codex CLI",
     "grok": "Grok CLI",
     "qwen": "Qwen Code",
@@ -46,7 +48,26 @@ AGENT_LABELS = {
     "prime_agent": "Prime Agent",
     "omp": "OMP",
     "deepseek_harness": "DeepSeek Harness",
+    "trae": "Trae",
+    "trae_cn": "Trae CN",
 }
+
+# Session-level labels for agents with more than one front end. The agent key
+# (and every agent-level total) stays the same; only session rows differ.
+SOURCE_LABELS = {
+    ("antigravity", "app"): "Antigravity App",
+    ("antigravity", "agy"): "agy",
+}
+# Source assumed for sessions that carry none (ledger rows written before sources existed).
+DEFAULT_SOURCES = {"antigravity": "agy"}
+
+
+def session_label(agent: str, source: Optional[str] = None) -> str:
+    """Display label of one session: the source's label, else the agent's."""
+    src = source or DEFAULT_SOURCES.get(agent)
+    if src and (agent, src) in SOURCE_LABELS:
+        return SOURCE_LABELS[(agent, src)]
+    return AGENT_LABELS.get(agent, agent)
 
 
 @dataclass
@@ -66,6 +87,9 @@ class Message:
     account: Optional[str] = None
     gen_s: Optional[float] = None
     ttft_s: Optional[float] = None
+    # credits charged for this response by agents that bill in credits instead of
+    # tokens (Qoder, WorkBuddy, Trae). 0.0 for token-billed agents.
+    credits: float = 0.0
 
 
 @dataclass
@@ -91,6 +115,9 @@ class Session:
     cwd_counts: Dict[str, int] = field(default_factory=dict)
     # path -> git remote URL recorded by the agent itself
     remote_hints: Dict[str, str] = field(default_factory=dict)
+    # front end that wrote the session when an agent has several (Antigravity:
+    # "app" or "agy"); None for every other agent
+    source: Optional[str] = None
 
     def note_time(self, ts: Optional[float]) -> None:
         if ts is None:
@@ -114,13 +141,29 @@ class ParseError(Exception):
 def parse_iso(ts) -> Optional[float]:
     if not ts or not isinstance(ts, str):
         return None
+    return _parse_iso_string(ts)
+
+
+@lru_cache(maxsize=16384)
+def _parse_iso_string(ts: str) -> Optional[float]:
     s = ts.strip()
+    # The usual UTC timestamps need no fractional-second truncation.
+    if (len(s) in (20, 24, 27) and s[4:5] == "-" and s[7:8] == "-"
+            and s[10:11] == "T" and s[13:14] == ":" and s[16:17] == ":"
+            and s.endswith("Z") and (len(s) == 20 or s[19:20] == ".")):
+        try:
+            return datetime.fromisoformat(s[:-1] + "+00:00").timestamp()
+        except ValueError:
+            return None
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
-    # Python 3.9 fromisoformat accepts at most 6 fractional digits
-    m = re.match(r"^(.*?\.\d{1,6})\d*(.*)$", s)
+    # Python 3.9/3.10 fromisoformat accepts exactly 3 or 6 fractional digits
+    m = re.match(r"^(.*?\.)(\d+)(.*)$", s)
     if m:
-        s = m.group(1) + m.group(2)
+        s = m.group(1) + (m.group(2) + "000000")[:6] + m.group(3)
+    # ... and only "+HH:MM" offsets, not "+HHMM"
+    if "T" in s or " " in s:
+        s = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", s)
     try:
         dt = datetime.fromisoformat(s)
     except ValueError:
@@ -141,13 +184,27 @@ def local_day(ts: float) -> str:
 
 
 def local_timezone_name() -> str:
-    """IANA name of the zone ``local_day`` uses: $TZ, else the /etc/localtime
-    symlink target (macOS and most Linux), else /etc/timezone, else the UTC
-    offset. Windows has no tz database path, so it always ends at the offset
-    (``Etc/GMT+N`` or ``UTC``), which needs no ``tzdata`` package."""
+    """Resolve the local IANA zone, falling back to the current UTC offset."""
     tz = os.environ.get("TZ", "").lstrip(":")
     if tz and "/" in tz and not tz.startswith("/"):
         return tz
+    if winsupport.is_windows():
+        if not os.environ.get("TZ"):
+            name = _windows_timezone_name()
+            if name:
+                return name
+        _warn_fixed_offset()
+        return offset_timezone_name()
+    if "TZ" in os.environ and not tz.startswith("/"):
+        if not tz:
+            return "UTC"
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(tz)
+            return tz
+        except (ValueError, KeyError):
+            _warn_fixed_offset()
+            return offset_timezone_name()
     candidates = [tz] if tz.startswith("/") else []
     candidates.append("/etc/localtime")
     for link in candidates:
@@ -165,7 +222,32 @@ def local_timezone_name() -> str:
                 return name
     except OSError:
         pass
+    _warn_fixed_offset()
     return offset_timezone_name()
+
+
+def _windows_timezone_name() -> Optional[str]:
+    """Look up the Windows system zone without relying on the current offset."""
+    try:
+        import winreg
+        from ..windows_timezones import WINDOWS_TO_IANA
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation") as key:
+            name, _ = winreg.QueryValueEx(key, "TimeZoneKeyName")
+        return WINDOWS_TO_IANA.get(name) if isinstance(name, str) else None
+    except (ImportError, OSError):
+        return None
+
+
+_fixed_offset_warned = False
+
+
+def _warn_fixed_offset():
+    global _fixed_offset_warned
+    if not _fixed_offset_warned:
+        _fixed_offset_warned = True
+        print("kanjo: warning: using a fixed timezone offset; daylight saving time may be incorrect", file=sys.stderr)
 
 
 def offset_timezone_name() -> str:
@@ -195,14 +277,14 @@ def local_zone(name: Optional[str] = None):
     """tzinfo for ``name`` (default: the local zone).
 
     Falls back to a fixed UTC offset when the IANA database is unavailable, which
-    is the normal case on Windows without the ``tzdata`` package. Never raises, so
-    no caller needs the tz database to exist.
+    can happen without the ``tzdata`` package or for an unknown zone.
     """
     zone_name = name or local_timezone_name()
     try:
         from zoneinfo import ZoneInfo
         return ZoneInfo(zone_name)
     except Exception:
+        _warn_fixed_offset()
         return fixed_offset_tz(zone_name)
 
 
@@ -739,16 +821,16 @@ def sqlite_uri_path(path: str) -> str:
     """The path part of a SQLite ``file:`` URI.
 
     Windows paths need the URI form ``file:///C:/dir/db`` (``file:C:\\dir\\db`` is
-    not a valid URI there; SQLite treats the ``C:`` as a scheme). POSIX paths keep
-    the ``/abs/path`` spelling they always had.
+    not a valid URI there; SQLite treats the ``C:`` as a scheme). Reserved
+    characters in either path must be escaped so SQLite opens the intended file.
     """
+    from urllib.parse import quote
     if winsupport.is_windows_path(path):
-        from urllib.parse import quote
         return "/" + quote(path.replace("\\", "/"), safe="/:")
     if path.startswith("/"):
         # A POSIX path stays POSIX even on a Windows host (logs from another machine).
-        return posixpath.normpath(path)
-    return os.path.abspath(path)
+        return quote(posixpath.normpath(path), safe="/")
+    return quote(os.path.abspath(path), safe="/")
 
 
 @contextlib.contextmanager

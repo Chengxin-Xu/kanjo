@@ -6,9 +6,158 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.16] - 2026-12-10
+
 ### Added
 
-- Windows: copy usage as a share image from the footer.
+- Trae and Trae CN are tracked (from their renderer logs; the repo bound to each session).
+- Credits: Qoder, WorkBuddy and Trae bill in credits rather than tokens. Kanjo records the credits each message charges and shows them next to the cost wherever there are any: Mac overview, projects, models, Agents view and sessions, and the iPhone overview, projects and agents. Credits are not converted into dollars.
+- iPhone: an Agents page with each agent's tokens, cost, credits, subscription multiple and quota, and a detail page with the token mix, models, output speed and where the money went.
+- iPhone: a medium "Usage" widget with today's cost, tokens and credits, and quota for up to three agents.
+
+### Changed
+
+- macOS: the overview shows the project chart and list above Subscription Value.
+
+### Fixed
+
+- iPhone Agents detail: usage outside any project is listed, so "where the money went" adds up to the agent's total.
+- Model rows no longer show "est." just because a multi-model or unattributed session was split between its models by tokens. "est." again means only that the model's price is unknown (Mac, iPhone, Windows and the terminal).
+
+## [0.6.15] - 2026-12-10
+
+### Added
+
+- Kanjo for iPhone is on the App Store (https://apps.apple.com/app/id6845208563): a read-only companion that shows the usage your Mac syncs through your own iCloud, with Home Screen and Lock Screen widgets for today's cost and your quota.
+
+### Changed
+
+- The phone snapshot carries per-day model usage, so the iPhone's model breakdown follows the selected dates. Update the Mac app to send it.
+- Windows: a project's model breakdown follows the selected dates, using the same daily model rows as the Mac.
+
+### Fixed
+
+- Cached reports refresh when a SQLite-based source or its write-ahead log changes.
+- Windows: Qwen no longer loops when a log path resolves to a drive root.
+- Windows: dates stored as Unix epoch values are read correctly.
+- Family server: the dashboard looks up member reports in one batch; redeploy the server to apply this change.
+
+## [0.6.14] - 2026-12-09
+
+### Added
+
+- API-equivalent pricing for MiniMax M4, MiniMax M3.1 Flash, GPT-6.2 Sol and Astra, Claude Fable 5.2, and Gemini 4 Neon and Hydrogen. GPT-6.2 estimates include the standard long-context rates above 272,000 prompt tokens.
+
+### Fixed
+
+- Mac and terminal model breakdowns use logged model usage for the selected dates, including sessions that switch models.
+
+## [0.6.13] - 2026-11-25
+
+### Added
+
+- Antigravity desktop app sessions are labelled "Antigravity App" and agy CLI sessions "agy"; the agent itself is shown as "Antigravity".
+- Antigravity desktop app usage is attributed to the Google account signed in to the app. Kanjo records the app's signed-in account as it refreshes, so app usage from before the first record stays under an unknown account.
+- Sessions started in a folder that is not a git repository count as a project named after that folder. Home, temporary and tool folders, including the Codex app's per-chat folders, still count as unattributed.
+- Family server: the dashboard has time ranges (today, this week, last week, 7 days, 30 days, since reset, billing cycle, all), comparisons with the previous period, a member ranking, model, provider and agent breakdowns, insights and a 62-day heatmap; redeploy the server to apply these changes.
+- Family server: a live countdown to the next quota reset.
+
+### Fixed
+
+- Publishing usage to a website repository works while that repository is on another branch or has uncommitted changes, and never touches the checkout.
+- Antigravity desktop app usage is no longer attributed to the account of an agy CLI session running at the same time.
+
+## [0.6.12] - 2026-11-22
+
+### Changed
+
+- Mac and Windows: a project's By model table follows the selected range instead of always showing all-time models.
+- Qwen: every session in the usage logs is billed, including runtime-only sessions.
+
+### Fixed
+
+- The app could show a data-contract error and stop syncing to iPhone when a provider reported no weekly quota reset.
+- Windows: usage days were bucketed with the wrong clock.
+- Claude usage of 1% or less is no longer shown as 100%.
+- An explicit `TZ` such as `TZ=UTC` sets the report time zone as well as the day buckets.
+- An out-of-range weekly reset time in the config is reported as a config error instead of breaking every export.
+- Dated OpenAI model names, `gpt-5-codex-mini` and dashed legacy Claude names get the right prices.
+- Disk cleanup never moves Claude memory folders or a tool's home folder, and re-imports changed logs before moving them.
+- Windows: disk cleanup asks before permanently deleting.
+- `kanjo publish-usage` recovers from its own stuck commits and refuses to push commits it did not make.
+- Sessions deleted inside an app's database stay in the ledger, and ledger files are readable only by you.
+- Caches are refreshed correctly for nested repositories, newly added remotes, rewritten token counts and changed session titles.
+- Pi, OMP and Prime fork copies are billed once, and Command Code sessions no longer collide.
+- `kanjo usage`: the Days view includes all sessions, project details show models for the selected range, and colours and alignment are fixed on basic terminals.
+- Mac: a superseded refresh stops its `kanjo export` process, and a late cache after a failed refresh is still applied.
+- Mac: the All range includes every session, and share percentages exclude hidden projects.
+- Windows: power events no longer block the interface, and settings write errors are shown.
+- Windows: refreshes keep the current page, and the update status no longer flickers.
+- iOS: CloudKit errors and day counts are reported correctly.
+- iOS: an unknown weekly percent stays unknown.
+- Family server: only admins can manage the family.
+- Family server: rate limits apply per device, and revoking a merged member's token works.
+
+## [0.6.11] - 2026-11-21
+
+### Added
+
+- Windows: set an Antigravity plan for each account in Settings.
+- Windows: the Overview now shows tokens used this week under the total.
+
+### Changed
+
+- Mac and Windows: range changes and summaries are faster on large reports.
+- Mac: the app uses less CPU while idle or while the panel is closed.
+- `kanjo export` and disk scans run faster, especially with large histories or many worktrees.
+- Live quota checks run concurrently and retain the last available results when a provider cannot be reached.
+- Mobile snapshots no longer include project paths or repository addresses, and mobile and family reports send only documented quota fields.
+- Family server: the dashboard loads faster on large histories, and report validation and token handling are more secure; redeploy the server to apply these changes.
+- French wording is more consistent, and `kanjo usage` translates view names and overflow labels.
+
+### Fixed
+
+- Disk cleanup moves only the paths shown in the confirmation preview and rechecks worktrees before removing them.
+- Disk cleanup skips scratch directories in use and refuses to follow a symlinked entry root.
+- Disk cleanup shows what was moved when a cleanup partly fails and keeps skipped entries selected for retry.
+- Windows: age-filtered disk cleanup works in every language, and the Disk page stays responsive during cleanup.
+- Windows: opening a session's attribution card works, and clickable rows can be used with the keyboard.
+- Windows: hover cards no longer appear after the pointer has left.
+- Windows: large token, session and file counts no longer cause reports to fail or display incorrectly.
+- Windows: local time zones and daylight saving time are handled correctly, and redirected `kanjo usage` output supports UTF-8.
+- Windows: quota reset changes wait for Apply, and Low Power Mode is respected at startup.
+- Windows: reports with a UTF-8 byte order mark load, and corrupt settings are preserved for recovery.
+- Windows: superseded refreshes stop their background processes, and settings and disk cache saves are more reliable.
+- Mac: background refreshes resume after sleep or Low Power Mode, and the Disk page opens for empty directories.
+- Mac and Windows: session counts exclude sessions with no usage in the selected range and sessions ending exactly at its start.
+- Mac and Windows: detected subscription renewal days from 29 to 31 are preserved when applying settings.
+- Mac: subscription edits appear promptly, and Antigravity account plans work with mixed-case email addresses.
+- iOS: a failed refresh keeps the current report visible, and project activity follows the report's time zone.
+- Mac and iOS: empty or unusual data no longer produces invalid bars or amounts.
+- Share images handle many agents, long labels, large numbers and empty ranges without clipping or overlapping.
+- Claude Pro is recognised when Claude reports its default subscription tier.
+- Model prices recognise more provider and dated names without crossing model tiers or producing negative costs.
+- Malformed usage records no longer hide valid messages in the same session, and database paths with special characters are read correctly.
+- Attribution exclusions take precedence over equally specific overrides.
+- `kanjo usage`: range totals, token breakdowns and subscription values match the apps more closely, including across daylight saving changes.
+- `kanjo usage`: project details open the correct row after filtering or sorting and update when the range changes.
+- `kanjo usage`: wide characters, terminal resizing while filtering and selection without colour display correctly.
+- This week's token count follows the report time when viewing an older report.
+- Live quota parsing handles malformed responses and reset times more reliably, and expired windows no longer show stale percentages.
+
+## [0.6.10] - 2026-11-19
+
+### Added
+
+- Windows: copy your usage as a share image from the photo button in the panel footer — the same wide card as on the Mac (total, project mosaic, agents with tokens, cost and value multiplier, input/output/cache totals), ready to paste into chats, documents or posts.
+
+### Changed
+
+- Windows: tidier overview. Long subscription names no longer run under the amount (the monthly price moves to the second line), amounts and multipliers line up in columns, all range pills fit in English and Chinese (longer languages scroll), the summary under the total breaks cleanly, project rows show when each project was last active, and the agent legend never cuts off names.
+
+### Fixed
+
+- Grok CLI sessions now show their real start time instead of starting and ending at the same moment.
 
 ## [0.6.9] - 2026-11-18
 

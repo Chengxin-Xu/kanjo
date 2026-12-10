@@ -17,6 +17,17 @@ final class DecodingTests: KanjoTestCase {
         XCTAssertTrue((6...8).contains(r.projects.count))
     }
 
+    func testWideTokenAndSessionCountsDecode() throws {
+        let session = #"{"agent":"test","started":"2026-01-01T00:00:00Z","ended":"2026-01-01T01:00:00Z","cost":0,"tokens":{"total":3000000000},"subagents":3000000000}"#
+        let decoded = try JSONDecoder().decode(Session.self, from: Data(session.utf8))
+        XCTAssertEqual(decoded.tokens.total, 3_000_000_000)
+        XCTAssertEqual(decoded.subagents, 3_000_000_000)
+        let day = #"{"day":"2026-01-01","cost":0,"tokens":1000000000000,"by_agent_tokens":{"test":3000000000}}"#
+        let decodedDay = try JSONDecoder().decode(DayCost.self, from: Data(day.utf8))
+        XCTAssertEqual(decodedDay.tokens, 1_000_000_000_000)
+        XCTAssertEqual(decodedDay.byAgentTokens?["test"], 3_000_000_000)
+    }
+
     func testQuotaWindowUsageDecodes() throws {
         let q = try XCTUnwrap(try loadFixture().quotaWindows?["claude"])
         XCTAssertEqual(q.weeklyUsedPercent, 57)
@@ -27,6 +38,27 @@ final class DecodingTests: KanjoTestCase {
         let w = try JSONDecoder().decode(QuotaWindow.self, from: Data(old.utf8))
         XCTAssertNil(w.weeklyUsedPercent)
         XCTAssertNil(w.fiveHourWindowHours)
+    }
+
+    func testQuotaWindowWithNullWeeklyResetIsSkipped() throws {
+        let data = try mutatedFixture { obj in
+            obj["quota_windows"] = [
+                "claude": ["weekly_resets_at": NSNull(), "weekly_window_hours": 168,
+                           "weekly_used_percent": 0, "source": "live"],
+                "codex": ["weekly_resets_at": "2026-11-25T00:00:00Z", "weekly_window_hours": 168,
+                          "source": "live",
+                          "extra_windows": [
+                              ["id": "bad", "used_percent": 5],
+                              ["id": "ok", "title": "OK", "resets_at": NSNull(), "used_percent": 5],
+                          ]],
+            ]
+        }
+        let r = try ReportDecoder.decode(data)
+        XCTAssertNil(r.quotaWindows?["claude"])
+        let codex = try XCTUnwrap(r.quotaWindows?["codex"])
+        XCTAssertEqual(codex.weeklyResetsAt, "2026-11-25T00:00:00Z")
+        XCTAssertEqual(codex.extraWindows?.map(\.id), ["ok"])
+        XCTAssertFalse(r.projects.isEmpty)
     }
 
     func testCostNoteDisplayText() throws {
@@ -89,6 +121,47 @@ final class DecodingTests: KanjoTestCase {
                 if s.attribution == "split" { XCTAssertLessThan(s.share, 1, s.id) }
             }
         }
+    }
+
+    func testCreditsDecodeAndDefaultToZero() throws {
+        func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
+            try JSONDecoder().decode(T.self, from: Data(json.utf8))
+        }
+
+        let agent = try decode(AgentCost.self, #"{"agent":"qodercli","label":"Qoder CLI","cost":0,"credits":12.5,"tokens":{"total":0},"sessions":1}"#)
+        XCTAssertEqual(agent.credits, 12.5)
+        let oldAgent = try decode(AgentCost.self, #"{"agent":"claude","label":"Claude","cost":1,"tokens":{"total":0},"sessions":1}"#)
+        XCTAssertEqual(oldAgent.credits, 0)
+
+        let model = try decode(ModelCost.self, #"{"model":"gpt-5","agent":"qodercli","cost":0,"credits":3,"tokens":{"total":0},"estimated":false}"#)
+        XCTAssertEqual(model.credits, 3)
+        let oldModel = try decode(ModelCost.self, #"{"model":"opus","agent":"claude","cost":1,"tokens":{"total":0},"estimated":false}"#)
+        XCTAssertEqual(oldModel.credits, 0)
+
+        let day = try decode(DayCost.self, #"{"day":"2026-10-22","cost":0,"credits":7,"tokens":0}"#)
+        XCTAssertEqual(day.credits, 7)
+        let oldDay = try decode(DayCost.self, #"{"day":"2026-10-22","cost":1,"tokens":10}"#)
+        XCTAssertEqual(oldDay.credits, 0)
+
+        let session = try decode(Session.self, #"{"agent":"qodercli","started":"2026-10-22T01:00:00Z","ended":"2026-10-22T02:00:00Z","cost":0,"credits":4,"tokens":{"total":0}}"#)
+        XCTAssertEqual(session.credits, 4)
+        let oldSession = try decode(Session.self, #"{"agent":"claude","started":"2026-10-22T01:00:00Z","ended":"2026-10-22T02:00:00Z","cost":1,"tokens":{"total":10}}"#)
+        XCTAssertEqual(oldSession.credits, 0)
+
+        let bucket = try decode(SessionBucket.self, #"{"cost":0,"credits":9,"tokens":{"total":0},"sessions":1,"sessions_detail":[]}"#)
+        XCTAssertEqual(bucket.credits, 9)
+        let oldBucket = try decode(SessionBucket.self, #"{"cost":1,"tokens":{"total":10},"sessions":1,"sessions_detail":[]}"#)
+        XCTAssertEqual(oldBucket.credits, 0)
+
+        let totals = try decode(Aggregate.self, #"{"cost":0,"credits":21,"tokens":{"total":0},"sessions":1}"#)
+        XCTAssertEqual(totals.credits, 21)
+        let oldTotals = try decode(Aggregate.self, #"{"cost":1,"tokens":{"total":10},"sessions":1}"#)
+        XCTAssertEqual(oldTotals.credits, 0)
+
+        let project = try decode(Project.self, #"{"id":"p","name":"p","cost":0,"credits":15,"tokens":{"total":0},"sessions":0,"by_agent":[],"by_model":[],"by_day":[]}"#)
+        XCTAssertEqual(project.credits, 15)
+        let oldProject = try decode(Project.self, #"{"id":"p","name":"p","cost":1,"tokens":{"total":10},"sessions":0,"by_agent":[],"by_model":[],"by_day":[]}"#)
+        XCTAssertEqual(oldProject.credits, 0)
     }
 
     func testFixtureCoversRequiredCases() throws {

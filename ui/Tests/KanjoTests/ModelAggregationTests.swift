@@ -138,7 +138,7 @@ final class ModelAggregationTests: KanjoTestCase {
         XCTAssertFalse(result.first?.estimated ?? true)
     }
 
-    /// 验证多模型会话平分 token，整除余数给首个模型，且标记 estimated=true；单模型会话标记 estimated=false。
+    /// 验证多模型会话平分 token，整除余数给首个模型，不标记 estimated（「预估」只指价格未知）；单模型会话同样 estimated=false。
     func testMultiModelSessionSplitsEvenlyWithRemainderToFirstModel() {
         // 会话总 token = 100 (input: 10, output: 20, cacheRead: 30, cacheWrite: 40)
         // 3 个模型平分：
@@ -200,10 +200,10 @@ final class ModelAggregationTests: KanjoTestCase {
         XCTAssertEqual(m1?.cost ?? 0, 10.0, accuracy: 1e-9)
         XCTAssertEqual(m2?.cost ?? 0, 10.0, accuracy: 1e-9)
 
-        // 多模型会话标记为 estimated = true
-        XCTAssertTrue(m0?.estimated ?? false)
-        XCTAssertTrue(m1?.estimated ?? false)
-        XCTAssertTrue(m2?.estimated ?? false)
+        // 按 token 拆分多模型会话不是「价格预估」，不能打 estimated 标记
+        XCTAssertFalse(m0?.estimated ?? true)
+        XCTAssertFalse(m1?.estimated ?? true)
+        XCTAssertFalse(m2?.estimated ?? true)
     }
 
     /// 验证范围报告下模型行总 token 之和严格等于总览 hero 总 token 数（包含项目会话与未归属/已排除会话）。
@@ -380,5 +380,94 @@ final class ModelAggregationTests: KanjoTestCase {
         XCTAssertEqual(modelsWithByDay.first?.tokens.total, 800)
         XCTAssertEqual(modelsWithByDay.first?.cost ?? 0, 10.0, accuracy: 1e-4)
         XCTAssertEqual(modelsWithByDay.reduce(0) { $0 + $1.tokens.total }, reportWithByDay.tokens)
+    }
+
+    /// 多 agent 项目：每个 agent 的模型行只分它自己在范围内的花费，不按会话时间重叠把整个项目的花费摊到别的 agent 上。
+    func testRangeModelRowsSplitPerAgent() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let todayStart = cal.date(from: DateComponents(year: 2026, month: 10, day: 22))!
+        let now = cal.date(from: DateComponents(year: 2026, month: 10, day: 22, hour: 12))!
+        let todaySpec = RangeSpec(range: .today, calendar: cal, start: todayStart, end: now)
+
+        let claude = Session(
+            id: "c1", agent: "claude", label: "Claude Code",
+            started: "2026-10-22T09:00:00Z", ended: "2026-10-22T10:00:00Z",
+            cwd: nil, branch: nil, models: ["claude-opus"],
+            cost: 90, tokens: Tokens(total: 900_000), share: 1, attribution: "dominant", subagents: 0)
+        let codex = Session(
+            id: "x1", agent: "codex", label: "Codex CLI",
+            started: "2026-10-21T01:00:00Z", ended: "2026-10-22T01:00:00Z",
+            cwd: nil, branch: nil, models: ["gpt-5-codex"],
+            cost: 70, tokens: Tokens(total: 700_000), share: 1, attribution: "dominant", subagents: 0)
+        let fp = FilteredProject(
+            project: makeProject(id: "p", models: []),
+            cost: 100, tokens: 1_000_000, sessions: 2,
+            byAgent: [
+                AgentCost(agent: "claude", label: "Claude Code", cost: 90, tokens: Tokens(total: 900_000), sessions: 1),
+                AgentCost(agent: "codex", label: "Codex CLI", cost: 10, tokens: Tokens(total: 100_000), sessions: 1),
+            ],
+            byDay: [], sessionsDetail: [claude, codex])
+        let report = FilteredReport(
+            spec: todaySpec, projects: [fp],
+            unattributed: FilteredBucket(cost: 0, tokens: 0, sessions: 0, sessionsDetail: []),
+            excluded: FilteredBucket(cost: 0, tokens: 0, sessions: 0, sessionsDetail: []),
+            cost: 100, tokens: 1_000_000, sessions: 2,
+            firstActive: "2026-10-22", lastActive: "2026-10-22")
+
+        let models = ModelAggregation.aggregate(in: report)
+        let codexModels = models.filter { $0.agent == "codex" }
+        let claudeModels = models.filter { $0.agent == "claude" }
+        XCTAssertEqual(codexModels.reduce(0) { $0 + $1.cost }, 10, accuracy: 1e-6)
+        XCTAssertEqual(codexModels.reduce(0) { $0 + $1.tokens.total }, 100_000)
+        XCTAssertEqual(claudeModels.reduce(0) { $0 + $1.cost }, 90, accuracy: 1e-6)
+        XCTAssertEqual(claudeModels.reduce(0) { $0 + $1.tokens.total }, 900_000)
+    }
+
+    /// All 范围也要算上未归属 / 已排除的会话，否则模型行之和小于 hero 总额，且全时段低于 30 天。
+    func testAllRangeIncludesUnattributedAndExcludedSessions() {
+        let opus = ModelCost(model: "claude-opus-5-5", agent: "claude", cost: 100, tokens: Tokens(total: 1000))
+        let p = makeProject(id: "p", models: [opus])
+        let fp = FilteredProject(project: p, cost: 100, tokens: 1000, sessions: 0,
+                                 byAgent: [], byDay: [], sessionsDetail: [])
+        let s = Session(
+            id: "u1", agent: "claude", label: "Claude Code",
+            started: "2026-10-22T09:00:00Z", ended: "2026-10-22T10:00:00Z",
+            cwd: nil, branch: nil, models: ["claude-opus-5-5"],
+            cost: 40, tokens: Tokens(total: 400), share: 1, attribution: "none", subagents: 0)
+        let u = FilteredBucket(cost: 40, tokens: 400, sessions: 1, sessionsDetail: [s])
+        let report = makeFilteredReport(projects: [fp], unattributed: u, isAll: true)
+
+        let models = ModelAggregation.aggregate(in: report)
+        XCTAssertEqual(models.reduce(0) { $0 + $1.cost }, report.cost, accuracy: 1e-9)
+        XCTAssertEqual(models.reduce(0) { $0 + $1.tokens.total }, report.tokens)
+        let row = models.first { $0.model == "claude-opus-5-5" }
+        XCTAssertEqual(row?.cost ?? 0, 140, accuracy: 1e-9)
+        XCTAssertEqual(row?.tokens.total, 1400)
+    }
+
+    /// 项目页：非 All 范围只列该项目范围内会话用到的模型，不带出全部时间的 by_model。
+    func testProjectRangeListsOnlyInRangeModels() {
+        let allTime = [
+            ModelCost(model: "opus", agent: "claude", cost: 500, tokens: makeTokens(input: 100_000)),
+            ModelCost(model: "grok", agent: "grok", cost: 50, tokens: makeTokens(input: 10_000)),
+            ModelCost(model: "gpt", agent: "codex", cost: 20, tokens: makeTokens(input: 5_000)),
+        ]
+        let s = Session(
+            id: "s1", agent: "claude", label: "Claude Code", started: "2026-10-22T08:00:00Z",
+            ended: "2026-10-22T08:10:00Z", cwd: nil, branch: nil, models: ["opus"],
+            cost: 3.0, tokens: makeTokens(input: 100, output: 200, cacheRead: 300, cacheWrite: 400),
+            share: 1, attribution: "dominant", subagents: 0, title: nil
+        )
+        let fp = FilteredProject(project: makeProject(id: "p1", models: allTime, sessions: [s]),
+                                 cost: 3.0, tokens: 1000, sessions: 1,
+                                 byAgent: [], byDay: [], sessionsDetail: [s])
+        let ranged = ModelAggregation.aggregate(project: fp, spec: RangeSpec(range: .days7, calendar: Calendar(identifier: .gregorian)))
+        XCTAssertEqual(ranged.map(\.model), ["opus"])
+        XCTAssertEqual(ranged.first?.tokens.total, 1000)
+        XCTAssertEqual(ranged.first?.cost ?? 0, 3.0, accuracy: 1e-9)
+
+        let all = ModelAggregation.aggregate(project: fp, spec: RangeSpec(range: .all, calendar: Calendar(identifier: .gregorian)))
+        XCTAssertEqual(all, allTime)
     }
 }

@@ -40,6 +40,22 @@ final class ShareSummaryTests: KanjoTestCase {
         return try JSONDecoder().decode(UsageReport.self, from: json.data(using: .utf8)!)
     }
 
+    func testTinyProjectShareUsesActualTotal() throws {
+        var report = try makeReport()
+        report.projects = [report.projects[0]]
+        report.projects[0].cost = 0.005
+        report.totals.cost = 0.005
+        let summary = ShareSummary.build(report: report, rangeRaw: "all")
+        XCTAssertEqual(summary.topProjects[0].share, 1, accuracy: 1e-9)
+    }
+
+    func testResetCaptionUsesSummaryReferenceTime() throws {
+        let report = try ReportDecoder.decode(Data(contentsOf: DefaultPaths.sampleFixture))
+        let now = ReportDates.parseTimestamp("2026-10-23T02:00:00Z")!
+        let expected = RangeCaptionBuilder.caption(for: .sinceReset, report: report, now: now)!.text
+        XCTAssertEqual(ShareSummary.build(report: report, rangeRaw: "sinceReset", now: now).rangeLabel, expected)
+    }
+
     func testBuild() throws {
         let report = try makeReport()
         let summary = ShareSummary.build(report: report, rangeRaw: "all")
@@ -63,6 +79,23 @@ final class ShareSummaryTests: KanjoTestCase {
         XCTAssertTrue(sharesSum <= 1.0001)
     }
     
+    func testHiddenProjectsLeftOutOfAgentProjectShares() throws {
+        let report = try makeReport()
+        let now = Date(timeIntervalSince1970: 1763460000)
+        let summary = ShareSummary.build(report: report, rangeRaw: "all", now: now, hiddenProjects: ["p1"])
+        XCTAssertFalse(summary.agentSummaryRows.isEmpty)
+        for row in summary.agentSummaryRows {
+            XCTAssertFalse(row.projectShares.contains { $0.projectId == "p1" }, row.agent)
+            let shares = row.projectShares.map(\.share).reduce(0, +) + (row.othersProjectShare?.share ?? 0)
+            if !row.projectShares.isEmpty { XCTAssertEqual(shares, 1, accuracy: 1e-9) }
+        }
+        for row in summary.agentRows {
+            XCTAssertFalse(row.projectShares.contains { $0.name == "Project 1" }, row.agent)
+        }
+        let all = ShareSummary.build(report: report, rangeRaw: "all", now: now)
+        XCTAssertTrue(all.agentSummaryRows.contains { $0.projectShares.contains { $0.projectId == "p1" } })
+    }
+
     func testAgentRowsMatchAgentSummary() throws {
         let report = try makeReport()
         let now = Date(timeIntervalSince1970: 1763460000)

@@ -13,6 +13,8 @@
 "common.show_all" = "显示全部 %d 个 %@";
 "common.unknown" = "(未知)";
 "common.cost_note_default" = "按公开 API 价格估算的 API 等价费用，非实际订阅支出。";
+"common.credits" = "Credits";
+"common.credits_help" = "按 credits 计费的 agent（Qoder、WorkBuddy、Trae）消耗的 credits，不计入花费。";
 
 /* 时间范围 */
 "timerange.all.short" = "全部";
@@ -128,6 +130,8 @@
 "settings.subscriptions.price" = "月费";
 "settings.subscriptions_note" = "“应用”通过 CLI 保存续费日；“重置”恢复自动检测。无订阅的 agent 不计入“账单周期”范围。";
 "settings.renews_on_day" = "每月 %d 日续费";
+"settings.renews_on_detected_day" = "约在每月 %d 日续费（来自订阅开通日）";
+"settings.set_manual_renewal_day" = "指定续费日（1–28）…";
 "settings.renews_day_help" = "每月日期（1–28）";
 "settings.renews_day_disabled_help" = "编辑需要 CLI 数据源";
 "settings.open_billing_page" = "打开账单页面";
@@ -270,6 +274,7 @@
 "overview.count.session.plural" = "%d 次会话";
 "overview.tokens_count" = "%@ token";
 "overview.this_week_tokens" = "本周：%@ token";
+"overview.credits_count" = "%@ Credits";
 "overview.help.no_usage_range" = "此范围内无用量。";
 "overview.help.cache_reads" = "%@ 的 token 为缓存读取。";
 "overview.help.daily_summed" = "花费和 token 由按日数据累加；会话按开始时间计数。";
@@ -358,10 +363,11 @@
 "project.no_usage_range" = "此范围内无用量。";
 "project.agent_detail" = "%d 次会话 · %@ tok · %@";
 "project.agent_detail_no_sessions" = "%@ tok · %@";
-"project.cycle_share" = "此仓库：占本账期 %@ 用量的 %@";
+"project.cycle_share" = "此仓库：占本账期 %2$@ 用量的 %1$@";
 "project.section.by_model" = "按模型";
 "project.model" = "模型";
 "project.cost" = "花费";
+"project.credits" = "Credits";
 "project.estimated" = "预估";
 "project.estimated_help" = "此模型价格未知；按同系列最高档位预估。";
 "project.section.by_day" = "按日";
@@ -462,9 +468,15 @@
 "disk.block.not_merged" = "未合并";
 "disk.block.worktree_remove_failed" = "git 拒绝移除";
 "disk.block.nothing_to_move" = "没有可移动的内容";
+"disk.block.move_failed" = "无法移动";
+"disk.block.changed" = "预览后已变化";
+"disk.block.refused" = "已拒绝";
 "disk.block.explanation.not_merged" = "分支还没有合并进默认分支，清理已合并工作树时不会动它。";
 "disk.block.explanation.worktree_remove_failed" = "git worktree remove 拒绝移除这个工作树（例如已锁定或有改动），文件夹原样保留。";
 "disk.block.explanation.nothing_to_move" = "这里除了单独列出的条目之外没有别的内容。";
+"disk.block.explanation.move_failed" = "无法移动该文件或文件夹（例如正在被占用）。已经移走的仍在废纸篓里，其余保持原样。";
+"disk.block.explanation.changed" = "该路径已与 dry-run 预览不一致，确认步骤因此跳过了它。";
+"disk.block.explanation.refused" = "Kanjo 不会清理这个路径：它是受保护的文件夹（例如个人主目录或系统文件夹），或是指向别处的链接。";
 
 /* 会话 */
 "session.untitled" = "(无标题)";
@@ -517,14 +529,19 @@
 "ios.updated_device" = "更新于 %@ · %@";
 "ios.empty.title" = "还没有快照";
 "ios.empty.body" = "在 Mac 上打开 Kanjo 并开启 iCloud 同步，就能在这里看到 AI 用量。";
+"ios.empty.signed_out.title" = "这台 iPhone 的 iCloud 不可用";
+"ios.empty.signed_out.body" = "Kanjo 从 iCloud 读取用量。请到「设置 → Apple 账户」登录 iCloud（如果提示，重新输入密码），使用和 Mac 相同的 Apple ID，然后点「重试」。";
+"ios.empty.signed_out.open_settings" = "打开设置";
 "ios.empty.account" = "这台 iPhone 的 iCloud 账户码是 %@。如果 Mac 上 Kanjo 设置里显示的码不同，说明两台设备登录的不是同一个 Apple ID。";
 "ios.error.title" = "无法载入快照";
 "ios.error.missing_payload" = "快照记录中没有数据。";
 "ios.loading" = "正在载入…";
+"ios.all_projects" = "全部项目";
 "ios.all_models" = "全部模型";
 "ios.quota_used" = "已用 %@";
 "ios.quota_no_data" = "暂无额度数据";
 "ios.projects" = "项目";
+"ios.agents" = "按 agent";
 "ios.language" = "语言";
 "ios.empty.try_sample" = "预览示例数据";
 "ios.sample.banner" = "示例数据 · 在 Mac 上开启 iCloud 同步即可查看您的真实用量";
@@ -533,6 +550,37 @@
 "ios.empty.step1" = "在 Mac 上安装 Kanjo（GitHub 免费开源）";
 "ios.empty.step2" = "打开 Kanjo 设置 → 通用，开启 iCloud 同步";
 "ios.empty.step3" = "确保两台设备登录同一个 Apple ID";
+
+/* iOS 小组件 */
+"ios.widget.today.name" = "今天";
+"ios.widget.today.desc" = "今天花费、对比昨天变化与近期每日热力条。";
+"ios.widget.quota.name" = "额度";
+"ios.widget.quota.desc" = "5 小时与每周额度进度及重置时间。";
+"ios.widget.quota_ring.name" = "额度圆环";
+"ios.widget.quota_ring.desc" = "一目了然查看每周已用额度百分比。";
+"ios.widget.today_quota.name" = "今天 + 5 小时";
+"ios.widget.today_quota.desc" = "今天花费与 5 小时额度及重置时间。";
+"ios.widget.inline.name" = "一行";
+"ios.widget.inline.desc" = "在锁屏时钟上方显示今天花费。";
+"ios.widget.usage.name" = "用量";
+"ios.widget.usage.desc" = "今天的花费、token 和 credits，以及最多三个 agent 的额度。";
+"ios.widget.today_title" = "今天";
+"ios.widget.inline_today" = "今天 %@";
+"ios.widget.vs_yesterday" = "较昨天 %@";
+"ios.widget.updated_at" = "%@ 更新";
+"ios.widget.hours_ago" = "%d 小时前";
+"ios.widget.days_ago" = "%d 天前";
+"ios.widget.setup_sync" = "打开 Kanjo 设置同步";
+"ios.widget.quota_reset" = "已重置";
+"ios.widget.sample" = "示例";
+"ios.widget.no_quota" = "无额度数据";
+"ios.widget.five_hour_short" = "5h";
+"ios.widget.weekly_short" = "每周";
+"ios.widget.resets_at" = "%@ 重置";
+"ios.widget.seven_day_total" = "7 天合计";
+"ios.widget.daily_average" = "日均";
+"ios.widget.intent.agent" = "Agent";
+"ios.widget.intent.auto" = "自动（最新）";
 
 /* Antigravity 账号管理 */
 "overview.agy.title_quota_week" = "Antigravity 账号 · 本额度周（%@ 起）";

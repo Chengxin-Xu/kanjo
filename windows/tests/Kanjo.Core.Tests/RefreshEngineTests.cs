@@ -201,6 +201,44 @@ public sealed class RefreshEngineTests : KanjoTestCase
         Assert.Equal(TimeSpan.FromSeconds(110), timers.LastPending!.Delay);
     }
 
+    /// <summary>防抖刷新已经排好、电脑睡了：唤醒后要补刷（Suspend 取消了计时器，不能就此丢掉）。</summary>
+    [Fact]
+    public void TestScheduledRefreshSurvivesSleep()
+    {
+        var (engine, timers, watchers, power, clock, refreshes) = NewEngine();
+        using var _engine = engine;
+        engine.StartWatcher(["/tmp/kanjo-logs"]);
+
+        watchers.RaiseFileEvent();
+        Assert.True(engine.HasScheduledRefresh);
+        power.RaiseSuspend();
+        Assert.False(engine.HasScheduledRefresh);
+
+        clock.Advance(30 * 60);
+        power.RaiseResume();
+        Assert.Equal([RefreshTrigger.Background], refreshes);
+    }
+
+    /// <summary>打开节电模式：已排好的防抖刷新要取消，关掉节电后再补。</summary>
+    [Fact]
+    public void TestLowPowerCancelsArmedRefresh()
+    {
+        var (engine, timers, watchers, power, clock, refreshes) = NewEngine();
+        using var _engine = engine;
+        engine.StartWatcher(["/tmp/kanjo-logs"]);
+
+        watchers.RaiseFileEvent();
+        var armed = timers.LastPending!;
+        engine.SetLowPowerMode(true);
+        Assert.False(engine.HasScheduledRefresh);
+        Assert.True(armed.WasCancelled);
+        Assert.Empty(refreshes);
+
+        clock.Advance(600);
+        engine.SetLowPowerMode(false);
+        Assert.Equal([RefreshTrigger.Background], refreshes);
+    }
+
     [Fact]
     public void TestLowPowerModeSuppressesAndResumes()
     {
@@ -223,6 +261,28 @@ public sealed class RefreshEngineTests : KanjoTestCase
         power.RaiseLowPowerMode(false);
         Assert.False(engine.IsLowPowerMode);
         Assert.Equal([RefreshTrigger.Background], refreshes);
+    }
+
+    [Fact]
+    public void TestLowPowerAlreadyOnAtAttachSuppressesFallback()
+    {
+        var timers = new FakeBackgroundScheduler();
+        var power = new FakePowerMonitor();
+        // 挂上监听之前就已经是节电模式：事件发生在订阅之前，启动时必须读当前值。
+        power.RaiseLowPowerMode(true);
+        var clock = new Clock();
+        var engine = new RefreshEngine(timers, () => clock.Now, 30);
+        var refreshes = new List<RefreshTrigger>();
+        engine.RefreshRequested += trigger => refreshes.Add(trigger);
+        engine.Attach(new FakeLogWatcherFactory(), power);
+        using var _engine = engine;
+
+        Assert.True(engine.IsLowPowerMode);
+        engine.RestartFallbackTimer(30);
+        clock.Advance(3600);
+        timers.Periodic!.Fire();
+        Assert.Empty(refreshes);
+        Assert.True(engine.PendingWakeRefresh);
     }
 
     [Fact]
