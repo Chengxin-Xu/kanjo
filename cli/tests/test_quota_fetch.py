@@ -13,6 +13,18 @@ from unittest import mock
 from kanjo import quota, quota_claude_cache, quota_fetch, subscriptions
 
 
+# Never run the real Antigravity CLI from tests; tests that cover it patch it in.
+_NO_AGY = mock.patch.object(quota_fetch, "_find_agy_executable", return_value=None)
+
+
+def setUpModule():
+    _NO_AGY.start()
+
+
+def tearDownModule():
+    _NO_AGY.stop()
+
+
 class QuotaFetchTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="kanjo-quota-fetch-")
